@@ -1,55 +1,71 @@
 import SwiftUI
 import AVFoundation
 import MediaPlayer
+import CoreImage
 import UniformTypeIdentifiers
 
 // MARK: - App Entry Point
 @main
 struct MusiQApp: App {
-    @StateObject private var library = LibraryViewModel()
+    @StateObject private var player = MusiQEngine()
     
     var body: some Scene {
         WindowGroup {
-            RootTabView()
-                .environmentObject(library)
+            MainTabView()
+                .environmentObject(player)
                 .preferredColorScheme(.dark)
         }
     }
 }
 
+// MARK: - Haptics
+enum Haptics {
+    static func light() { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
+    static func medium() { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
+    static func success() { UINotificationFeedbackGenerator().notificationOccurred(.success) }
+}
+
 // MARK: - Models
-struct Track: Identifiable, Codable, Equatable {
-    let id: UUID
+enum TrackSource: String, Codable {
+    case local
+    case audius
+    case itunes
+}
+
+struct Track: Identifiable, Codable, Equatable, Hashable {
+    let id: String
     var title: String
     var artist: String
-    var fileName: String
-    var coverFileName: String?
+    var album: String
     var duration: Double
+    var source: TrackSource
+    var streamURLString: String?
+    var localFileName: String?
+    var artworkURLString: String?
+    var localCoverFileName: String?
     var dateAdded: Date
     
-    var audioURL: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent(fileName)
+    var playbackURL: URL? {
+        if source == .local, let localFileName {
+            return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent(localFileName)
+        }
+        if let streamURLString { return URL(string: streamURLString) }
+        return nil
     }
     
-    var coverURL: URL? {
-        guard let coverFileName else { return nil }
+    var localCoverURL: URL? {
+        guard let localCoverFileName else { return nil }
         return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Covers", isDirectory: true)
-            .appendingPathComponent(coverFileName)
+            .appendingPathComponent(localCoverFileName)
     }
 }
 
-struct Playlist: Identifiable, Codable {
-    let id: UUID
-    var name: String
-    var trackIDs: [UUID]
-}
-
-struct SpotifyOEmbed: Decodable {
-    let title: String
-    let thumbnail_url: String?
-    let provider_name: String?
+struct LyricLine: Identifiable, Equatable {
+    let id = UUID()
+    let time: Double
+    let text: String
 }
 
 enum VisualizerMode: String, CaseIterable {
@@ -58,24 +74,78 @@ enum VisualizerMode: String, CaseIterable {
     case vinyl = "Side Vinyl"
 }
 
-// MARK: - Library & Playback Engine
+enum OnlineProvider: String, CaseIterable {
+    case audius = "Full Streams"
+    case itunes = "Catalog"
+}
+
+// MARK: - Online API DTOs
+private struct AudiusSearchResponse: Decodable {
+    let data: [AudiusTrack]
+}
+
+private struct AudiusTrack: Decodable {
+    let id: String
+    let title: String
+    let duration: Double?
+    let user: AudiusUser
+    let artwork: AudiusArtwork?
+    
+    struct AudiusUser: Decodable { let name: String }
+    struct AudiusArtwork: Decodable {
+        let size480: String?
+        let size150: String?
+        enum CodingKeys: String, CodingKey {
+            case size480 = "480x480"
+            case size150 = "150x150"
+        }
+    }
+}
+
+private struct ITunesSearchResponse: Decodable {
+    let results: [ITunesTrack]
+}
+
+private struct ITunesTrack: Decodable {
+    let trackId: Int?
+    let trackName: String?
+    let artistName: String?
+    let collectionName: String?
+    let previewUrl: String?
+    let artworkUrl100: String?
+    let trackTimeMillis: Double?
+}
+
+private struct LRCLibResponse: Decodable {
+    let syncedLyrics: String?
+    let plainLyrics: String?
+}
+
+// MARK: - Core Audio, Search & Library Engine
 @MainActor
-final class LibraryViewModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
-    @Published var tracks: [Track] = []
-    @Published var playlists: [Playlist] = []
+final class MusiQEngine: ObservableObject {
+    @Published var libraryTracks: [Track] = []
+    @Published var trendingTracks: [Track] = []
+    @Published var searchResults: [Track] = []
+    @Published var isSearching: Bool = false
+    @Published var isLoadingTrending: Bool = false
+    
     @Published var queue: [Track] = []
     @Published var currentTrack: Track?
     @Published var isPlaying: Bool = false
     @Published var currentTime: Double = 0
     @Published var duration: Double = 1
+    @Published var isShuffle: Bool = false
+    @Published var isRepeat: Bool = false
     @Published var visualizerMode: VisualizerMode = .sleeve
-    @Published var totalSecondsListened: Double = 0
+    @Published var accentColor: Color = Color(red: 0.32, green: 0.22, blue: 0.48)
+    @Published var lyrics: [LyricLine] = []
+    @Published var isLoadingLyrics: Bool = false
+    @Published var toastMessage: String?
     
-    // Replace with your deployed spotDL / audio resolver endpoint
-    @Published var spotifyDownloaderURL: String = "https://your-backend.vercel.app/api/spotify-download"
-    
-    private var player: AVAudioPlayer?
-    private var timer: Timer?
+    private var avPlayer: AVPlayer?
+    private var timeObserver: Any?
+    private var endObserver: NSObjectProtocol?
     
     private var docsURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -83,20 +153,16 @@ final class LibraryViewModel: NSObject, ObservableObject, AVAudioPlayerDelegate 
     private var coversURL: URL {
         docsURL.appendingPathComponent("Covers", isDirectory: true)
     }
-    private var tracksStoreURL: URL {
-        docsURL.appendingPathComponent("musiq_tracks.json")
-    }
-    private var playlistsStoreURL: URL {
-        docsURL.appendingPathComponent("musiq_playlists.json")
+    private var storeURL: URL {
+        docsURL.appendingPathComponent("musiq_v2_library.json")
     }
     
-    override init() {
-        super.init()
+    init() {
         try? FileManager.default.createDirectory(at: coversURL, withIntermediateDirectories: true)
         configureAudioSession()
         configureRemoteCommands()
         loadLibrary()
-        totalSecondsListened = UserDefaults.standard.double(forKey: "musiq_total_seconds")
+        Task { await fetchTrendingOnline() }
     }
     
     private func configureAudioSession() {
@@ -128,35 +194,142 @@ final class LibraryViewModel: NSObject, ObservableObject, AVAudioPlayerDelegate 
             return .success
         }
         center.changePlaybackPositionCommand.addTarget { [weak self] event in
-            guard let pos = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
-            Task { @MainActor in self?.seek(to: pos.positionTime) }
+            guard let e = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            Task { @MainActor in self?.seek(to: e.positionTime) }
             return .success
+        }
+    }
+    
+    // MARK: Toast
+    func showToast(_ message: String) {
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+            toastMessage = message
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            if toastMessage == message {
+                withAnimation(.easeOut(duration: 0.25)) { toastMessage = nil }
+            }
         }
     }
     
     // MARK: Persistence
     func loadLibrary() {
-        if let data = try? Data(contentsOf: tracksStoreURL),
-           let decoded = try? JSONDecoder().decode([Track].self, from: data) {
-            tracks = decoded.filter { FileManager.default.fileExists(atPath: $0.audioURL.path) }
-        }
-        if let data = try? Data(contentsOf: playlistsStoreURL),
-           let decoded = try? JSONDecoder().decode([Playlist].self, from: data) {
-            playlists = decoded
+        guard let data = try? Data(contentsOf: storeURL),
+              let decoded = try? JSONDecoder().decode([Track].self, from: data) else { return }
+        libraryTracks = decoded.filter { track in
+            if track.source == .local {
+                return track.playbackURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+            }
+            return true
         }
     }
     
     func saveLibrary() {
-        if let data = try? JSONEncoder().encode(tracks) {
-            try? data.write(to: tracksStoreURL, options: .atomic)
-        }
-        if let data = try? JSONEncoder().encode(playlists) {
-            try? data.write(to: playlistsStoreURL, options: .atomic)
+        if let data = try? JSONEncoder().encode(libraryTracks) {
+            try? data.write(to: storeURL, options: .atomic)
         }
     }
     
-    // MARK: Import Audio (Local File or Downloaded Spotify MP3)
-    func importAudioFile(from sourceURL: URL, fallbackTitle: String? = nil, fallbackCoverData: Data? = nil) async {
+    func isSaved(_ track: Track) -> Bool {
+        libraryTracks.contains(where: { $0.id == track.id })
+    }
+    
+    func toggleSaveToLibrary(_ track: Track) {
+        Haptics.light()
+        if let idx = libraryTracks.firstIndex(where: { $0.id == track.id }) {
+            let removed = libraryTracks.remove(at: idx)
+            if removed.source == .local, let url = removed.playbackURL {
+                try? FileManager.default.removeItem(at: url)
+            }
+            showToast("Removed from Library")
+        } else {
+            var saved = track
+            saved.dateAdded = Date()
+            libraryTracks.insert(saved, at: 0)
+            showToast("Saved to Library")
+        }
+        saveLibrary()
+    }
+    
+    // MARK: Online Search & Trending
+    func fetchTrendingOnline() async {
+        isLoadingTrending = true
+        defer { isLoadingTrending = false }
+        guard let url = URL(string: "https://discoveryprovider.audius.co/v1/tracks/trending?limit=15&app_name=MusiQ") else { return }
+        do {
+            let (data, _) = try await URLSession.shared.data(from: url)
+            let decoded = try JSONDecoder().decode(AudiusSearchResponse.self, from: data)
+            trendingTracks = decoded.data.map { mapAudiusTrack($0) }
+        } catch {
+            print("Trending fetch failed:", error)
+        }
+    }
+    
+    func searchOnline(query: String, provider: OnlineProvider) async {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            searchResults = []
+            return
+        }
+        isSearching = true
+        defer { isSearching = false }
+        
+        guard let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else { return }
+        
+        do {
+            switch provider {
+            case .audius:
+                guard let url = URL(string: "https://discoveryprovider.audius.co/v1/tracks/search?query=\(encoded)&limit=25&app_name=MusiQ") else { return }
+                let (data, _) = try await URLSession.shared.data(from: url)
+                let decoded = try JSONDecoder().decode(AudiusSearchResponse.self, from: data)
+                searchResults = decoded.data.map { mapAudiusTrack($0) }
+                
+            case .itunes:
+                guard let url = URL(string: "https://itunes.apple.com/search?term=\(encoded)&media=music&entity=song&limit=25") else { return }
+                let (data, _) = try await URLSession.shared.data(from: url)
+                let decoded = try JSONDecoder().decode(ITunesSearchResponse.self, from: data)
+                searchResults = decoded.results.compactMap { item in
+                    guard let preview = item.previewUrl, let title = item.trackName else { return nil }
+                    let highResArt = item.artworkUrl100?.replacingOccurrences(of: "100x100bb", with: "600x600bb")
+                    return Track(
+                        id: "itunes_\(item.trackId ?? Int.random(in: 1...999999))",
+                        title: title,
+                        artist: item.artistName ?? "Unknown Artist",
+                        album: item.collectionName ?? "Single",
+                        duration: (item.trackTimeMillis ?? 30000) / 1000.0,
+                        source: .itunes,
+                        streamURLString: preview,
+                        localFileName: nil,
+                        artworkURLString: highResArt,
+                        localCoverFileName: nil,
+                        dateAdded: Date()
+                    )
+                }
+            }
+        } catch {
+            print("Search error:", error)
+        }
+    }
+    
+    private func mapAudiusTrack(_ t: AudiusTrack) -> Track {
+        Track(
+            id: "audius_\(t.id)",
+            title: t.title,
+            artist: t.user.name,
+            album: "Audius",
+            duration: t.duration ?? 180,
+            source: .audius,
+            streamURLString: "https://discoveryprovider.audius.co/v1/tracks/\(t.id)/stream?app_name=MusiQ",
+            localFileName: nil,
+            artworkURLString: t.artwork?.size480 ?? t.artwork?.size150,
+            localCoverFileName: nil,
+            dateAdded: Date()
+        )
+    }
+    
+    // MARK: Local File Import
+    func importLocalAudio(from sourceURL: URL) async {
         let accessing = sourceURL.startAccessingSecurityScopedResource()
         defer { if accessing { sourceURL.stopAccessingSecurityScopedResource() } }
         
@@ -164,143 +337,169 @@ final class LibraryViewModel: NSObject, ObservableObject, AVAudioPlayerDelegate 
         let destination = docsURL.appendingPathComponent(safeName)
         
         do {
-            if sourceURL.path != destination.path {
-                if FileManager.default.fileExists(atPath: destination.path) {
-                    try FileManager.default.removeItem(at: destination)
-                }
-                try FileManager.default.copyItem(at: sourceURL, to: destination)
-            }
-            
+            try FileManager.default.copyItem(at: sourceURL, to: destination)
             let asset = AVURLAsset(url: destination)
-            let rawDuration = (try? await asset.load(.duration).seconds) ?? 0
+            let secs = (try? await asset.load(.duration).seconds) ?? 0
             let metadata = (try? await asset.load(.commonMetadata)) ?? []
             
-            var title = fallbackTitle ?? sourceURL.deletingPathExtension().lastPathComponent
+            var title = sourceURL.deletingPathExtension().lastPathComponent
             var artist = "Unknown Artist"
-            var artworkData: Data? = fallbackCoverData
+            var album = "Local Import"
+            var coverName: String?
             
             for item in metadata {
                 guard let key = item.commonKey else { continue }
-                if key == .commonKeyTitle, let val = try? await item.load(.stringValue), !val.isEmpty {
-                    title = val
-                } else if key == .commonKeyArtist, let val = try? await item.load(.stringValue), !val.isEmpty {
-                    artist = val
-                } else if key == .commonKeyArtwork, let data = try? await item.load(.dataValue) {
-                    artworkData = data
+                if key == .commonKeyTitle, let v = try? await item.load(.stringValue), !v.isEmpty { title = v }
+                if key == .commonKeyArtist, let v = try? await item.load(.stringValue), !v.isEmpty { artist = v }
+                if key == .commonKeyAlbumName, let v = try? await item.load(.stringValue), !v.isEmpty { album = v }
+                if key == .commonKeyArtwork, let data = try? await item.load(.dataValue) {
+                    let name = "\(UUID().uuidString).jpg"
+                    try? data.write(to: coversURL.appendingPathComponent(name), options: .atomic)
+                    coverName = name
                 }
             }
             
-            var coverName: String?
-            if let artworkData {
-                let name = "\(UUID().uuidString).jpg"
-                try? artworkData.write(to: coversURL.appendingPathComponent(name), options: .atomic)
-                coverName = name
-            }
-            
-            let newTrack = Track(
-                id: UUID(),
+            let track = Track(
+                id: "local_\(UUID().uuidString)",
                 title: title,
                 artist: artist,
-                fileName: safeName,
-                coverFileName: coverName,
-                duration: rawDuration.isFinite ? rawDuration : 0,
+                album: album,
+                duration: secs.isFinite ? secs : 0,
+                source: .local,
+                streamURLString: nil,
+                localFileName: safeName,
+                artworkURLString: nil,
+                localCoverFileName: coverName,
                 dateAdded: Date()
             )
-            
-            tracks.insert(newTrack, at: 0)
+            libraryTracks.insert(track, at: 0)
             saveLibrary()
+            showToast("Imported \(title)")
         } catch {
-            print("Import error:", error)
+            print("Local import failed:", error)
         }
     }
     
-    func deleteTrack(_ track: Track) {
-        if currentTrack?.id == track.id {
-            stop()
-        }
-        try? FileManager.default.removeItem(at: track.audioURL)
-        if let coverURL = track.coverURL {
-            try? FileManager.default.removeItem(at: coverURL)
-        }
-        tracks.removeAll { $0.id == track.id }
-        queue.removeAll { $0.id == track.id }
-        saveLibrary()
-    }
-    
-    func createPlaylist(name: String) {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        playlists.append(Playlist(id: UUID(), name: trimmed, trackIDs: []))
-        saveLibrary()
-    }
-    
-    // MARK: Playback Controls
+    // MARK: Playback
     func play(_ track: Track) {
-        do {
-            player?.stop()
-            let audioPlayer = try AVAudioPlayer(contentsOf: track.audioURL)
-            audioPlayer.delegate = self
-            audioPlayer.prepareToPlay()
-            audioPlayer.play()
-            
-            player = audioPlayer
+        guard let url = track.playbackURL else { return }
+        Haptics.light()
+        cleanupPlayerObservers()
+        
+        let item = AVPlayerItem(url: url)
+        let newPlayer = AVPlayer(playerItem: item)
+        avPlayer = newPlayer
+        
+        withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
             currentTrack = track
-            duration = max(audioPlayer.duration, 1)
-            currentTime = 0
-            isPlaying = true
-            startTimer()
-            updateNowPlayingInfo()
-        } catch {
-            print("Playback failed:", error)
         }
+        currentTime = 0
+        duration = max(track.duration, 1)
+        isPlaying = true
+        lyrics = []
+        
+        newPlayer.play()
+        attachPlayerObservers(to: newPlayer, item: item)
+        updateNowPlayingInfo()
+        
+        Task {
+            await extractDominantColor(for: track)
+            await fetchLyrics(for: track)
+        }
+    }
+    
+    private func attachPlayerObservers(to player: AVPlayer, item: AVPlayerItem) {
+        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            Task { @MainActor in
+                guard let self else { return }
+                let secs = time.seconds
+                if secs.isFinite { self.currentTime = secs }
+                if let itemDur = player.currentItem?.duration.seconds, itemDur.isFinite, itemDur > 0 {
+                    self.duration = itemDur
+                }
+            }
+        }
+        
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.isRepeat {
+                    self.seek(to: 0)
+                    self.resume()
+                } else {
+                    self.playNext()
+                }
+            }
+        }
+    }
+    
+    private func cleanupPlayerObservers() {
+        if let timeObserver, let avPlayer {
+            avPlayer.removeTimeObserver(timeObserver)
+        }
+        timeObserver = nil
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+        endObserver = nil
     }
     
     func togglePlayPause() {
+        Haptics.medium()
         isPlaying ? pause() : resume()
     }
     
     func pause() {
-        player?.pause()
+        avPlayer?.pause()
         isPlaying = false
         updateNowPlayingInfo()
     }
     
     func resume() {
-        if player == nil, let first = tracks.first {
-            play(first)
-            return
-        }
-        player?.play()
+        avPlayer?.play()
         isPlaying = true
         updateNowPlayingInfo()
     }
     
-    func stop() {
-        player?.stop()
-        player = nil
-        currentTrack = nil
-        isPlaying = false
-        currentTime = 0
-        timer?.invalidate()
-    }
-    
     func seek(to time: Double) {
-        player?.currentTime = time
+        let target = CMTime(seconds: time, preferredTimescale: 600)
+        avPlayer?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
         currentTime = time
         updateNowPlayingInfo()
     }
     
+    func addToQueue(_ track: Track, playNext: Bool = false) {
+        Haptics.success()
+        if playNext {
+            queue.insert(track, at: 0)
+            showToast("Playing Next: \(track.title)")
+        } else {
+            queue.append(track)
+            showToast("Added to Queue")
+        }
+    }
+    
     func playNext() {
         if !queue.isEmpty {
-            let next = queue.removeFirst()
-            play(next)
+            play(queue.removeFirst())
             return
         }
-        guard let current = currentTrack,
-              let idx = tracks.firstIndex(where: { $0.id == current.id }),
-              !tracks.isEmpty else { return }
-        let nextIdx = (idx + 1) % tracks.count
-        play(tracks[nextIdx])
+        let pool = !libraryTracks.isEmpty ? libraryTracks : trendingTracks
+        guard !pool.isEmpty else { return }
+        if isShuffle, let random = pool.randomElement() {
+            play(random)
+            return
+        }
+        if let current = currentTrack, let idx = pool.firstIndex(where: { $0.id == current.id }) {
+            play(pool[(idx + 1) % pool.count])
+        } else if let first = pool.first {
+            play(first)
+        }
     }
     
     func playPrevious() {
@@ -308,170 +507,345 @@ final class LibraryViewModel: NSObject, ObservableObject, AVAudioPlayerDelegate 
             seek(to: 0)
             return
         }
-        guard let current = currentTrack,
-              let idx = tracks.firstIndex(where: { $0.id == current.id }),
-              !tracks.isEmpty else { return }
-        let prevIdx = (idx - 1 + tracks.count) % tracks.count
-        play(tracks[prevIdx])
+        let pool = !libraryTracks.isEmpty ? libraryTracks : trendingTracks
+        guard !pool.isEmpty, let current = currentTrack,
+              let idx = pool.firstIndex(where: { $0.id == current.id }) else { return }
+        play(pool[(idx - 1 + pool.count) % pool.count])
     }
     
-    func addToQueue(_ track: Track, playNext: Bool = false) {
-        if playNext {
-            queue.insert(track, at: 0)
-        } else {
-            queue.append(track)
+    // MARK: Dynamic Artwork Color Extraction (Muted Apple Music Style)
+    private func extractDominantColor(for track: Track) async {
+        var uiImage: UIImage?
+        if let local = track.localCoverURL {
+            uiImage = UIImage(contentsOfFile: local.path)
+        } else if let str = track.artworkURLString, let url = URL(string: str),
+                  let (data, _) = try? await URLSession.shared.data(from: url) {
+            uiImage = UIImage(data: data)
+        }
+        guard let image = uiImage, let ciImage = CIImage(image: image) else {
+            withAnimation(.easeInOut(duration: 0.6)) {
+                accentColor = Color(red: 0.28, green: 0.20, blue: 0.44)
+            }
+            return
+        }
+        let extent = CIVector(x: ciImage.extent.origin.x, y: ciImage.extent.origin.y, z: ciImage.extent.size.width, w: ciImage.extent.size.height)
+        guard let filter = CIFilter(name: "CIAreaAverage", parameters: [kCIInputImageKey: ciImage, kCIInputExtentKey: extent]),
+              let output = filter.outputImage else { return }
+        var bitmap = [UInt8](repeating: 0, count: 4)
+        CIContext().render(output, toBitmap: &bitmap, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: nil)
+        
+        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        UIColor(red: CGFloat(bitmap[0])/255, green: CGFloat(bitmap[1])/255, blue: CGFloat(bitmap[2])/255, alpha: 1)
+            .getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+        
+        let tuned = UIColor(hue: h, saturation: min(s, 0.58), brightness: min(max(b, 0.25), 0.45), alpha: 1)
+        withAnimation(.easeInOut(duration: 0.7)) {
+            accentColor = Color(uiColor: tuned)
         }
     }
     
-    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        Task { @MainActor in
-            self.playNext()
+    // MARK: Synced Lyrics (LRCLIB)
+    func fetchLyrics(for track: Track) async {
+        isLoadingLyrics = true
+        defer { isLoadingLyrics = false }
+        var comps = URLComponents(string: "https://lrclib.net/api/get")
+        comps?.queryItems = [
+            URLQueryItem(name: "artist_name", value: track.artist),
+            URLQueryItem(name: "track_name", value: track.title)
+        ]
+        guard let url = comps?.url else { return }
+        do {
+            let (data, _) = try await URLSession.shared.data(from: url)
+            let decoded = try JSONDecoder().decode(LRCLibResponse.self, from: data)
+            if let synced = decoded.syncedLyrics {
+                lyrics = parseLRC(synced)
+            } else if let plain = decoded.plainLyrics {
+                lyrics = plain.components(separatedBy: .newlines).map { LyricLine(time: 0, text: $0) }
+            }
+        } catch {
+            lyrics = []
         }
     }
     
-    private func startTimer() {
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, let player = self.player else { return }
-                self.currentTime = player.currentTime
-                if self.isPlaying {
-                    self.totalSecondsListened += 0.5
-                    UserDefaults.standard.set(self.totalSecondsListened, forKey: "musiq_total_seconds")
-                }
+    private func parseLRC(_ lrc: String) -> [LyricLine] {
+        var result: [LyricLine] = []
+        let regex = try? NSRegularExpression(pattern: #"\[(\d+):(\d+(?:\.\d+)?)\](.*)"#)
+        for line in lrc.components(separatedBy: .newlines) {
+            let ns = line as NSString
+            if let match = regex?.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) {
+                let min = Double(ns.substring(with: match.range(at: 1))) ?? 0
+                let sec = Double(ns.substring(with: match.range(at: 2))) ?? 0
+                let text = ns.substring(with: match.range(at: 3)).trimmingCharacters(in: .whitespaces)
+                if !text.isEmpty { result.append(LyricLine(time: min * 60 + sec, text: text)) }
             }
         }
+        return result
     }
     
     private func updateNowPlayingInfo() {
         guard let track = currentTrack else { return }
-        var info: [String: Any] = [
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
             MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.artist,
+            MPMediaItemPropertyAlbumTitle: track.album,
             MPMediaItemPropertyPlaybackDuration: duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
         ]
-        if let coverURL = track.coverURL, let image = UIImage(contentsOfFile: coverURL.path) {
-            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
-        }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 }
 
-// MARK: - Root Tab View
-struct RootTabView: View {
-    @EnvironmentObject var library: LibraryViewModel
-    @State private var selectedTab = 1
+// MARK: - Main Tab View
+struct MainTabView: View {
+    @EnvironmentObject var engine: MusiQEngine
+    @State private var selectedTab = 0
     @State private var showFullPlayer = false
     @State private var showFileImporter = false
-    @State private var showSpotifySheet = false
     
     var body: some View {
         ZStack(alignment: .bottom) {
             TabView(selection: $selectedTab) {
-                PlaylistsView()
-                    .tabItem { Label("Playlists", systemImage: "music.note.list") }
+                HomeDiscoverView()
+                    .tabItem { Label("Home", systemImage: "house.fill") }
                     .tag(0)
                 
-                SongsView(
-                    showFileImporter: $showFileImporter,
-                    showSpotifySheet: $showSpotifySheet
-                )
-                .tabItem { Label("Songs", systemImage: "music.note") }
-                .tag(1)
+                OnlineSearchView()
+                    .tabItem { Label("Search", systemImage: "magnifyingglass") }
+                    .tag(1)
                 
-                SettingsView()
-                    .tabItem { Label("Settings", systemImage: "gearshape") }
+                LibraryView(showFileImporter: $showFileImporter)
+                    .tabItem { Label("Library", systemImage: "music.note.list") }
                     .tag(2)
-                
-                StatsView()
-                    .tabItem { Label("Stats", systemImage: "chart.bar.fill") }
-                    .tag(3)
             }
-            .tint(.purple)
+            .tint(.white)
             
-            if let current = library.currentTrack {
-                MiniPlayerBar(track: current)
+            // Floating Glass Mini-Player
+            if let track = engine.currentTrack {
+                MiniPlayerBar(track: track)
                     .padding(.horizontal, 12)
-                    .padding(.bottom, 56)
-                    .onTapGesture { showFullPlayer = true }
-            }
-        }
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.audio],
-            allowsMultipleSelection: true
-        ) { result in
-            if case .success(let urls) = result {
-                Task {
-                    for url in urls {
-                        await library.importAudioFile(from: url)
+                    .padding(.bottom, 58)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .onTapGesture {
+                        Haptics.light()
+                        showFullPlayer = true
                     }
-                }
             }
-        }
-        .sheet(isPresented: $showSpotifySheet) {
-            SpotifyImportSheet()
-                .environmentObject(library)
+            
+            // Top Floating Toast
+            if let toast = engine.toastMessage {
+                VStack {
+                    Text(toast)
+                        .font(.footnote.weight(.semibold))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(.ultraThinMaterial)
+                        .clipShape(Capsule())
+                        .shadow(radius: 10)
+                        .padding(.top, 8)
+                    Spacer()
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(100)
+            }
         }
         .fullScreenCover(isPresented: $showFullPlayer) {
             FullPlayerView()
-                .environmentObject(library)
+                .environmentObject(engine)
+        }
+        .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result {
+                Task {
+                    for url in urls { await engine.importLocalAudio(from: url) }
+                }
+            }
         }
     }
 }
 
-// MARK: - Songs View
-struct SongsView: View {
-    @EnvironmentObject var library: LibraryViewModel
-    @Binding var showFileImporter: Bool
-    @Binding var showSpotifySheet: Bool
-    @State private var searchText = ""
+// MARK: - Home / Discover View (Spotify + Apple Music Hybrid)
+struct HomeDiscoverView: View {
+    @EnvironmentObject var engine: MusiQEngine
     
-    var filteredTracks: [Track] {
-        if searchText.isEmpty { return library.tracks }
-        return library.tracks.filter {
-            $0.title.localizedCaseInsensitiveContains(searchText) ||
-            $0.artist.localizedCaseInsensitiveContains(searchText)
-        }
+    private var greeting: String {
+        let hour = Calendar.current.component(.hour, from: Date())
+        if hour < 12 { return "Good Morning" }
+        if hour < 18 { return "Good Afternoon" }
+        return "Good Evening"
     }
     
     var body: some View {
         NavigationStack {
-            Group {
-                if library.tracks.isEmpty {
-                    ContentUnavailableView {
-                        Label("No Songs Yet", systemImage: "music.note")
-                    } description: {
-                        Text("Import audio files from your device or download directly from Spotify.")
-                    } actions: {
-                        HStack(spacing: 12) {
-                            Button("Import Files") { showFileImporter = true }
-                                .buttonStyle(.borderedProminent)
-                                .tint(.purple)
-                            Button("From Spotify") { showSpotifySheet = true }
-                                .buttonStyle(.borderedProminent)
-                                .tint(.green)
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 26) {
+                    // Quick Picks Grid (Spotify Style)
+                    if !engine.libraryTracks.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("Jump Back In")
+                                .font(.title3.bold())
+                            
+                            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                                ForEach(engine.libraryTracks.prefix(6)) { track in
+                                    Button { engine.play(track) } label: {
+                                        HStack(spacing: 10) {
+                                            ArtworkView(track: track, size: 52, radius: 6)
+                                            Text(track.title)
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.white)
+                                                .lineLimit(2)
+                                                .multilineTextAlignment(.leading)
+                                            Spacer(minLength: 4)
+                                        }
+                                        .background(Color.white.opacity(0.08))
+                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                    }
+                                }
+                            }
                         }
+                    }
+                    
+                    // Trending Full Streams (Apple Music Horizontal Cards)
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Text("Trending Online")
+                                .font(.title3.bold())
+                            Spacer()
+                            if engine.isLoadingTrending {
+                                ProgressView().scaleEffect(0.8)
+                            }
+                        }
+                        
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 16) {
+                                ForEach(engine.trendingTracks) { track in
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        ArtworkView(track: track, size: 156, radius: 14)
+                                            .shadow(color: .black.opacity(0.4), radius: 8, y: 4)
+                                        Text(track.title)
+                                            .font(.subheadline.weight(.semibold))
+                                            .lineLimit(1)
+                                        Text(track.artist)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    .frame(width: 156)
+                                    .onTapGesture { engine.play(track) }
+                                    .contextMenu {
+                                        Button { engine.addToQueue(track, playNext: true) } label: {
+                                            Label("Play Next", systemImage: "text.insert")
+                                        }
+                                        Button { engine.toggleSaveToLibrary(track) } label: {
+                                            Label(engine.isSaved(track) ? "Remove from Library" : "Save to Library", systemImage: engine.isSaved(track) ? "checkmark.circle.fill" : "plus.circle")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 120)
+            }
+            .background(Color(red: 0.06, green: 0.06, blue: 0.08).ignoresSafeArea())
+            .navigationTitle(greeting)
+        }
+    }
+}
+
+// MARK: - Online Search View
+struct OnlineSearchView: View {
+    @EnvironmentObject var engine: MusiQEngine
+    @State private var query = ""
+    @State private var provider: OnlineProvider = .audius
+    
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                Picker("Source", selection: $provider) {
+                    ForEach(OnlineProvider.allCases, id: \.self) { p in
+                        Text(p.rawValue).tag(p)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
+                .onChange(of: provider) { _, _ in
+                    Task { await engine.searchOnline(query: query, provider: provider) }
+                }
+                
+                if engine.isSearching {
+                    Spacer()
+                    ProgressView("Searching \(provider.rawValue)...")
+                    Spacer()
+                } else if engine.searchResults.isEmpty {
+                    Spacer()
+                    ContentUnavailableView(
+                        query.isEmpty ? "Search Any Song" : "No Results",
+                        systemImage: "magnifyingglass",
+                        description: Text(query.isEmpty ? "Stream full tracks instantly or browse the catalog." : "Try a different song title or artist.")
+                    )
+                    Spacer()
+                } else {
+                    List {
+                        ForEach(engine.searchResults) { track in
+                            TrackRowView(track: track)
+                                .listRowBackground(Color.clear)
+                                .onTapGesture { engine.play(track) }
+                                .swipeActions(edge: .leading) {
+                                    Button { engine.addToQueue(track, playNext: true) } label: {
+                                        Label("Play Next", systemImage: "text.insert")
+                                    }
+                                    .tint(.purple)
+                                }
+                        }
+                    }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                    .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 80) }
+                }
+            }
+            .background(Color(red: 0.06, green: 0.06, blue: 0.08).ignoresSafeArea())
+            .navigationTitle("Search")
+            .searchable(text: $query, prompt: "Songs, artists, albums...")
+            .onSubmit(of: .search) {
+                Task { await engine.searchOnline(query: query, provider: provider) }
+            }
+        }
+    }
+}
+
+// MARK: - Library View
+struct LibraryView: View {
+    @EnvironmentObject var engine: MusiQEngine
+    @Binding var showFileImporter: Bool
+    
+    var body: some View {
+        NavigationStack {
+            Group {
+                if engine.libraryTracks.isEmpty {
+                    ContentUnavailableView {
+                        Label("Your Library is Empty", systemImage: "music.note")
+                    } description: {
+                        Text("Save songs from Search or import local MP3/M4A/FLAC files.")
+                    } actions: {
+                        Button("Import Local Audio") { showFileImporter = true }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.purple)
                     }
                 } else {
                     List {
-                        ForEach(filteredTracks) { track in
-                            TrackRow(track: track)
-                                .contentShape(Rectangle())
-                                .onTapGesture { library.play(track) }
+                        ForEach(engine.libraryTracks) { track in
+                            TrackRowView(track: track)
+                                .listRowBackground(Color.clear)
+                                .onTapGesture { engine.play(track) }
                                 .swipeActions(edge: .leading) {
-                                    Button {
-                                        library.addToQueue(track, playNext: true)
-                                    } label: {
+                                    Button { engine.addToQueue(track, playNext: true) } label: {
                                         Label("Play Next", systemImage: "text.insert")
                                     }
                                     .tint(.purple)
                                 }
                                 .swipeActions(edge: .trailing) {
                                     Button(role: .destructive) {
-                                        library.deleteTrack(track)
+                                        engine.toggleSaveToLibrary(track)
                                     } label: {
                                         Label("Delete", systemImage: "trash")
                                     }
@@ -479,254 +853,66 @@ struct SongsView: View {
                         }
                     }
                     .listStyle(.plain)
-                    .searchable(text: $searchText, prompt: "Search songs or artists")
+                    .scrollContentBackground(.hidden)
+                    .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 80) }
                 }
             }
-            .navigationTitle("Songs")
+            .background(Color(red: 0.06, green: 0.06, blue: 0.08).ignoresSafeArea())
+            .navigationTitle("Library")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button {
-                            showFileImporter = true
-                        } label: {
-                            Label("Import Audio Files", systemImage: "folder.badge.plus")
-                        }
-                        
-                        Button {
-                            showSpotifySheet = true
-                        } label: {
-                            Label("Import from Spotify", systemImage: "arrow.down.circle")
-                        }
-                    } label: {
-                        Image(systemName: "plus.circle.fill")
-                            .font(.title3)
-                    }
+                Button { showFileImporter = true } label: {
+                    Image(systemName: "plus.circle.fill")
+                        .font(.title3)
                 }
             }
         }
     }
 }
 
-struct TrackRow: View {
+// MARK: - Track Row
+struct TrackRowView: View {
+    @EnvironmentObject var engine: MusiQEngine
     let track: Track
     
     var body: some View {
         HStack(spacing: 12) {
-            TrackArtworkView(coverURL: track.coverURL, size: 48, cornerRadius: 8)
+            ArtworkView(track: track, size: 50, radius: 8)
             
             VStack(alignment: .leading, spacing: 3) {
                 Text(track.title)
-                    .font(.headline)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(engine.currentTrack?.id == track.id ? .purple : .white)
                     .lineLimit(1)
                 Text("\(track.artist) • \(formatTime(track.duration))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
+            
             Spacer()
+            
+            Button {
+                engine.toggleSaveToLibrary(track)
+            } label: {
+                Image(systemName: engine.isSaved(track) ? "checkmark.circle.fill" : "plus.circle")
+                    .font(.title3)
+                    .foregroundStyle(engine.isSaved(track) ? .green : .secondary)
+            }
+            .buttonStyle(.plain)
         }
         .padding(.vertical, 4)
+        .contentShape(Rectangle())
     }
 }
 
-// MARK: - Import from Spotify Sheet
-struct SpotifyImportSheet: View {
-    @EnvironmentObject var library: LibraryViewModel
-    @Environment(\.dismiss) private var dismiss
-    
-    @State private var spotifyURL: String = ""
-    @State private var preview: SpotifyOEmbed?
-    @State private var isLoadingPreview: Bool = false
-    @State private var isDownloading: Bool = false
-    @State private var statusMessage: String = ""
-    @State private var errorMessage: String?
-    
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 20) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Spotify Track URL")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    
-                    HStack {
-                        TextField("https://open.spotify.com/track/...", text: $spotifyURL)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .onChange(of: spotifyURL) { _, newValue in
-                                Task { await fetchPreviewIfValid(newValue) }
-                            }
-                        
-                        if !spotifyURL.isEmpty {
-                            Button {
-                                spotifyURL = ""
-                                preview = nil
-                                errorMessage = nil
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    .padding(14)
-                    .background(Color(.secondarySystemBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                }
-                
-                if isLoadingPreview {
-                    ProgressView("Loading Spotify preview...")
-                        .font(.caption)
-                } else if let preview {
-                    HStack(spacing: 14) {
-                        if let thumb = preview.thumbnail_url, let url = URL(string: thumb) {
-                            AsyncImage(url: url) { img in
-                                img.resizable().scaledToFill()
-                            } placeholder: {
-                                Color.gray.opacity(0.2)
-                            }
-                            .frame(width: 64, height: 64)
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                        }
-                        
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(preview.title)
-                                .font(.headline)
-                                .lineLimit(2)
-                            Text("Spotify Track")
-                                .font(.caption)
-                                .foregroundStyle(.green)
-                        }
-                        Spacer()
-                    }
-                    .padding(12)
-                    .background(Color(.secondarySystemBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
-                }
-                
-                if let errorMessage {
-                    Text(errorMessage)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                
-                if !statusMessage.isEmpty {
-                    HStack(spacing: 10) {
-                        ProgressView()
-                        Text(statusMessage)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                
-                Button {
-                    Task { await downloadFromSpotify() }
-                } label: {
-                    HStack {
-                        Image(systemName: "arrow.down.circle.fill")
-                        Text(isDownloading ? "Downloading..." : "Download to Library")
-                            .fontWeight(.semibold)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 14)
-                    .background(spotifyURL.isEmpty || isDownloading ? Color.gray.opacity(0.4) : Color.green)
-                    .foregroundStyle(.white)
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
-                }
-                .disabled(spotifyURL.isEmpty || isDownloading)
-                
-                Spacer()
-            }
-            .padding()
-            .navigationTitle("Import from Spotify")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                }
-            }
-        }
-    }
-    
-    private func fetchPreviewIfValid(_ rawURL: String) async {
-        guard rawURL.contains("spotify.com/"),
-              let encoded = rawURL.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "https://open.spotify.com/oembed?url=\(encoded)") else {
-            preview = nil
-            return
-        }
-        isLoadingPreview = true
-        defer { isLoadingPreview = false }
-        
-        if let (data, _) = try? await URLSession.shared.data(from: url),
-           let decoded = try? JSONDecoder().decode(SpotifyOEmbed.self, from: data) {
-            preview = decoded
-        }
-    }
-    
-    private func downloadFromSpotify() async {
-        guard spotifyURL.contains("spotify.com/") else {
-            errorMessage = "Please paste a valid Spotify link."
-            return
-        }
-        guard let endpoint = URL(string: library.spotifyDownloaderURL) else {
-            errorMessage = "Invalid downloader endpoint URL in Settings."
-            return
-        }
-        
-        errorMessage = nil
-        isDownloading = true
-        statusMessage = "Downloading audio & cover art..."
-        
-        do {
-            var request = URLRequest(url: endpoint)
-            request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try JSONEncoder().encode(["url": spotifyURL])
-            
-            let (tempURL, response) = try await URLSession.shared.download(for: request)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                throw URLError(.badServerResponse)
-            }
-            
-            var coverData: Data?
-            if let thumb = preview?.thumbnail_url, let thumbURL = URL(string: thumb) {
-                coverData = try? await URLSession.shared.data(from: thumbURL).0
-            }
-            
-            let suggestedName = http.suggestedFilename ?? "\(preview?.title ?? "spotify_track").mp3"
-            let stagingURL = FileManager.default.temporaryDirectory.appendingPathComponent(suggestedName)
-            if FileManager.default.fileExists(atPath: stagingURL.path) {
-                try FileManager.default.removeItem(at: stagingURL)
-            }
-            try FileManager.default.moveItem(at: tempURL, to: stagingURL)
-            
-            await library.importAudioFile(
-                from: stagingURL,
-                fallbackTitle: preview?.title,
-                fallbackCoverData: coverData
-            )
-            
-            isDownloading = false
-            statusMessage = ""
-            dismiss()
-        } catch {
-            isDownloading = false
-            statusMessage = ""
-            errorMessage = "Download failed: \(error.localizedDescription)"
-        }
-    }
-}
-
-// MARK: - Mini Player & Full Player
+// MARK: - Floating Mini-Player
 struct MiniPlayerBar: View {
-    @EnvironmentObject var library: LibraryViewModel
+    @EnvironmentObject var engine: MusiQEngine
     let track: Track
     
     var body: some View {
         HStack(spacing: 12) {
-            TrackArtworkView(coverURL: track.coverURL, size: 42, cornerRadius: 8)
+            ArtworkView(track: track, size: 42, radius: 8)
             
             VStack(alignment: .leading, spacing: 2) {
                 Text(track.title)
@@ -737,225 +923,404 @@ struct MiniPlayerBar: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
+            
             Spacer()
             
-            Button { library.togglePlayPause() } label: {
-                Image(systemName: library.isPlaying ? "pause.fill" : "play.fill")
+            Button { engine.togglePlayPause() } label: {
+                Image(systemName: engine.isPlaying ? "pause.fill" : "play.fill")
                     .font(.title3)
                     .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
             }
-            .padding(.trailing, 8)
             
-            Button { library.playNext() } label: {
+            Button { engine.playNext() } label: {
                 Image(systemName: "forward.fill")
-                    .font(.title3)
+                    .font(.subheadline)
                     .foregroundStyle(.white)
+                    .frame(width: 30, height: 30)
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.vertical, 8)
         .background(.ultraThinMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-        .shadow(radius: 8)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
+        )
+        .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
     }
 }
 
+// MARK: - Full Player View (Apple Music Ambient + 3-Way Deck)
 struct FullPlayerView: View {
-    @EnvironmentObject var library: LibraryViewModel
+    @EnvironmentObject var engine: MusiQEngine
     @Environment(\.dismiss) private var dismiss
+    @State private var showLyrics = false
+    @State private var showQueue = false
+    @State private var vinylAngle: Double = 0
+    @State private var isDraggingSlider = false
+    @State private var dragValue: Double = 0
     
     var body: some View {
         ZStack {
+            // Animated Artwork-Extracted Ambient Gradient
             LinearGradient(
-                colors: [Color(red: 0.16, green: 0.12, blue: 0.24), Color(red: 0.06, green: 0.06, blue: 0.08)],
-                startPoint: .top,
-                endPoint: .bottom
+                colors: [engine.accentColor, Color(red: 0.06, green: 0.06, blue: 0.08)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
             )
             .ignoresSafeArea()
             
-            VStack(spacing: 24) {
+            VStack(spacing: 22) {
+                // Drag Handle + Visualizer Switcher
+                Capsule()
+                    .fill(Color.white.opacity(0.35))
+                    .frame(width: 38, height: 5)
+                    .padding(.top, 8)
+                    .onTapGesture { dismiss() }
+                
                 HStack {
                     Button { dismiss() } label: {
                         Image(systemName: "chevron.down")
-                            .font(.title2.weight(.semibold))
-                            .foregroundStyle(.white)
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.85))
                     }
                     Spacer()
-                    Picker("Mode", selection: $library.visualizerMode) {
+                    Picker("Deck", selection: $engine.visualizerMode) {
                         ForEach(VisualizerMode.allCases, id: \.self) { mode in
                             Text(mode.rawValue).tag(mode)
                         }
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 240)
+                    .frame(width: 230)
                     Spacer()
-                    Color.clear.frame(width: 24, height: 24)
+                    if let track = engine.currentTrack {
+                        Button { engine.toggleSaveToLibrary(track) } label: {
+                            Image(systemName: engine.isSaved(track) ? "heart.fill" : "heart")
+                                .font(.title3)
+                                .foregroundStyle(engine.isSaved(track) ? .pink : .white.opacity(0.85))
+                        }
+                    }
                 }
-                .padding(.horizontal)
+                .padding(.horizontal, 22)
                 
                 Spacer()
                 
-                if let track = library.currentTrack {
-                    TrackArtworkView(
-                        coverURL: track.coverURL,
-                        size: 270,
-                        cornerRadius: library.visualizerMode == .vinyl ? 135 : 20
-                    )
-                    .shadow(radius: 20)
+                // 3-Way Hardware Visualizer Deck
+                if let track = engine.currentTrack {
+                    VisualizerDeckView(track: track, mode: engine.visualizerMode, isPlaying: engine.isPlaying)
+                        .id(track.id)
+                        .transition(.asymmetric(
+                            insertion: .scale(scale: 0.92).combined(with: .opacity),
+                            removal: .scale(scale: 0.92).combined(with: .opacity)
+                        ))
                     
-                    VStack(spacing: 6) {
+                    // Title & Artist
+                    VStack(spacing: 5) {
                         Text(track.title)
                             .font(.title2.bold())
-                            .multilineTextAlignment(.center)
+                            .lineLimit(1)
                         Text(track.artist)
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.white.opacity(0.72))
+                            .lineLimit(1)
                     }
-                    .padding(.horizontal)
+                    .padding(.horizontal, 28)
+                    .padding(.top, 8)
                 }
                 
-                VStack(spacing: 6) {
-                    Slider(
-                        value: Binding(
-                            get: { library.currentTime },
-                            set: { library.seek(to: $0) }
-                        ),
-                        in: 0...max(library.duration, 1)
-                    )
-                    .tint(.white)
+                // Apple Music-style Scrubber
+                VStack(spacing: 8) {
+                    GeometryReader { geo in
+                        let progress = min(max((isDraggingSlider ? dragValue : engine.currentTime) / max(engine.duration, 1), 0), 1)
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.white.opacity(0.22))
+                            Capsule().fill(Color.white).frame(width: geo.size.width * progress)
+                        }
+                        .frame(height: isDraggingSlider ? 10 : 5)
+                        .animation(.spring(response: 0.25), value: isDraggingSlider)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { val in
+                                    isDraggingSlider = true
+                                    let ratio = min(max(val.location.x / geo.size.width, 0), 1)
+                                    dragValue = ratio * engine.duration
+                                }
+                                .onEnded { val in
+                                    let ratio = min(max(val.location.x / geo.size.width, 0), 1)
+                                    engine.seek(to: ratio * engine.duration)
+                                    isDraggingSlider = false
+                                }
+                        )
+                    }
+                    .frame(height: 16)
                     
                     HStack {
-                        Text(formatTime(library.currentTime))
+                        Text(formatTime(isDraggingSlider ? dragValue : engine.currentTime))
                         Spacer()
-                        Text("-\(formatTime(max(library.duration - library.currentTime, 0)))")
+                        Text("-\(formatTime(max(engine.duration - (isDraggingSlider ? dragValue : engine.currentTime), 0)))")
                     }
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.65))
                 }
                 .padding(.horizontal, 28)
                 
-                HStack(spacing: 48) {
-                    Button { library.playPrevious() } label: {
+                // Transport Controls
+                HStack(spacing: 34) {
+                    Button {
+                        Haptics.light()
+                        engine.isShuffle.toggle()
+                    } label: {
+                        Image(systemName: "shuffle")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(engine.isShuffle ? .purple : .white.opacity(0.6))
+                    }
+                    
+                    Button { engine.playPrevious() } label: {
                         Image(systemName: "backward.fill").font(.title)
                     }
-                    Button { library.togglePlayPause() } label: {
-                        Image(systemName: library.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                            .font(.system(size: 64))
+                    
+                    Button { engine.togglePlayPause() } label: {
+                        Image(systemName: engine.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                            .font(.system(size: 68))
                     }
-                    Button { library.playNext() } label: {
+                    
+                    Button { engine.playNext() } label: {
                         Image(systemName: "forward.fill").font(.title)
+                    }
+                    
+                    Button {
+                        Haptics.light()
+                        engine.isRepeat.toggle()
+                    } label: {
+                        Image(systemName: "repeat")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(engine.isRepeat ? .purple : .white.opacity(0.6))
                     }
                 }
                 .foregroundStyle(.white)
                 
                 Spacer()
+                
+                // Bottom Action Bar (Lyrics + Queue)
+                HStack(spacing: 60) {
+                    Button { showLyrics = true } label: {
+                        Image(systemName: "quote.bubble")
+                            .font(.title3)
+                            .foregroundStyle(.white.opacity(0.8))
+                    }
+                    Button { showQueue = true } label: {
+                        Image(systemName: "list.bullet")
+                            .font(.title3)
+                            .foregroundStyle(.white.opacity(0.8))
+                    }
+                }
+                .padding(.bottom, 20)
             }
-            .padding(.top, 16)
+        }
+        .sheet(isPresented: $showLyrics) {
+            LyricsSheetView().environmentObject(engine)
+        }
+        .sheet(isPresented: $showQueue) {
+            QueueSheetView().environmentObject(engine)
         }
     }
 }
 
-// MARK: - Playlists, Settings & Stats Views
-struct PlaylistsView: View {
-    @EnvironmentObject var library: LibraryViewModel
-    @State private var showNewAlert = false
-    @State private var newName = ""
+// MARK: - 3-Way Visualizer Deck
+struct VisualizerDeckView: View {
+    let track: Track
+    let mode: VisualizerMode
+    let isPlaying: Bool
+    @State private var spin: Double = 0
+    
+    var body: some View {
+        ZStack {
+            switch mode {
+            case .sleeve:
+                ArtworkView(track: track, size: 285, radius: 22)
+                    .scaleEffect(isPlaying ? 1.0 : 0.94)
+                    .shadow(color: .black.opacity(0.5), radius: 24, y: 14)
+                    .animation(.spring(response: 0.45, dampingFraction: 0.72), value: isPlaying)
+                
+            case .vinyl:
+                ZStack {
+                    // Grooved Vinyl Disc Peeking Out
+                    ZStack {
+                        Circle()
+                            .fill(RadialGradient(colors: [Color(white: 0.14), .black], center: .center, startRadius: 20, endRadius: 120))
+                            .frame(width: 230, height: 230)
+                        Circle().stroke(Color.white.opacity(0.08), lineWidth: 1).frame(width: 190, height: 190)
+                        Circle().stroke(Color.white.opacity(0.08), lineWidth: 1).frame(width: 150, height: 150)
+                        ArtworkView(track: track, size: 78, radius: 39)
+                        Circle().fill(.black).frame(width: 12, height: 12)
+                    }
+                    .rotationEffect(.degrees(spin))
+                    .offset(x: 62)
+                    
+                    // Front Sleeve
+                    ArtworkView(track: track, size: 230, radius: 16)
+                        .offset(x: -42)
+                        .shadow(color: .black.opacity(0.6), radius: 16, x: 8)
+                }
+                .frame(height: 285)
+                
+            case .cassette:
+                ZStack {
+                    RoundedRectangle(cornerRadius: 20)
+                        .fill(Color(white: 0.12))
+                        .frame(width: 300, height: 190)
+                        .overlay(RoundedRectangle(cornerRadius: 20).stroke(Color.white.opacity(0.18), lineWidth: 1.5))
+                        .shadow(color: .black.opacity(0.5), radius: 18, y: 10)
+                    
+                    VStack(spacing: 14) {
+                        Text(track.title)
+                            .font(.caption.weight(.bold))
+                            .lineLimit(1)
+                            .padding(.horizontal, 16)
+                        
+                        HStack(spacing: 56) {
+                            ForEach(0..<2, id: \.self) { _ in
+                                Circle()
+                                    .strokeBorder(Color.white.opacity(0.8), style: StrokeStyle(lineWidth: 4, dash: [6, 6]))
+                                    .frame(width: 44, height: 44)
+                                    .rotationEffect(.degrees(spin))
+                            }
+                        }
+                        .padding(.horizontal, 28)
+                        .padding(.vertical, 14)
+                        .background(Color.black.opacity(0.65))
+                        .clipShape(Capsule())
+                    }
+                }
+                .frame(height: 285)
+            }
+        }
+        .onAppear {
+            if isPlaying {
+                withAnimation(.linear(duration: 8).repeatForever(autoreverses: false)) { spin = 360 }
+            }
+        }
+        .onChange(of: isPlaying) { _, playing in
+            if playing {
+                withAnimation(.linear(duration: 8).repeatForever(autoreverses: false)) { spin += 360 }
+            } else {
+                withAnimation(.easeOut(duration: 0.4)) { spin = spin }
+            }
+        }
+    }
+}
+
+// MARK: - Lyrics & Queue Sheets
+struct LyricsSheetView: View {
+    @EnvironmentObject var engine: MusiQEngine
+    @Environment(\.dismiss) private var dismiss
     
     var body: some View {
         NavigationStack {
             Group {
-                if library.playlists.isEmpty {
-                    ContentUnavailableView("No Playlists Yet", systemImage: "music.note.list", description: Text("Tap + to create a playlist."))
+                if engine.isLoadingLyrics {
+                    ProgressView("Fetching Lyrics...")
+                } else if engine.lyrics.isEmpty {
+                    ContentUnavailableView("No Lyrics Found", systemImage: "quote.bubble")
                 } else {
-                    List(library.playlists) { playlist in
-                        Text(playlist.name)
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 18) {
+                            ForEach(engine.lyrics) { line in
+                                let isActive = abs(engine.currentTime - line.time) < 2.5 && line.time > 0
+                                Text(line.text)
+                                    .font(isActive ? .title2.bold() : .title3.weight(.semibold))
+                                    .foregroundStyle(isActive ? .white : .white.opacity(0.45))
+                                    .onTapGesture {
+                                        if line.time > 0 { engine.seek(to: line.time) }
+                                    }
+                            }
+                        }
+                        .padding(24)
                     }
                 }
             }
-            .navigationTitle("Playlists")
+            .navigationTitle("Lyrics")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                Button { showNewAlert = true } label: {
-                    Image(systemName: "plus")
-                }
-            }
-            .alert("New Playlist", isPresented: $showNewAlert) {
-                TextField("Playlist name", text: $newName)
-                Button("Create") {
-                    library.createPlaylist(name: newName)
-                    newName = ""
-                }
-                Button("Cancel", role: .cancel) {}
+                Button("Done") { dismiss() }
             }
         }
     }
 }
 
-struct SettingsView: View {
-    @EnvironmentObject var library: LibraryViewModel
-    
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("Spotify Importer Backend") {
-                    TextField("Downloader API URL", text: $library.spotifyDownloaderURL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                }
-            }
-            .navigationTitle("Settings")
-        }
-    }
-}
-
-struct StatsView: View {
-    @EnvironmentObject var library: LibraryViewModel
+struct QueueSheetView: View {
+    @EnvironmentObject var engine: MusiQEngine
+    @Environment(\.dismiss) private var dismiss
     
     var body: some View {
         NavigationStack {
             List {
-                Section("Listening Time") {
-                    HStack {
-                        Text("Minutes Listened")
-                        Spacer()
-                        Text("\(Int(library.totalSecondsListened / 60)) min")
-                            .foregroundStyle(.secondary)
+                if let current = engine.currentTrack {
+                    Section("Now Playing") {
+                        TrackRowView(track: current)
                     }
-                    HStack {
-                        Text("Total Tracks")
-                        Spacer()
-                        Text("\(library.tracks.count)")
+                }
+                Section("Up Next (\(engine.queue.count))") {
+                    if engine.queue.isEmpty {
+                        Text("Queue is empty. Swipe right on any song to play it next.")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(engine.queue) { track in
+                            TrackRowView(track: track)
+                                .onTapGesture { engine.play(track) }
+                        }
+                        .onDelete { offsets in
+                            engine.queue.remove(atOffsets: offsets)
+                        }
                     }
                 }
             }
-            .navigationTitle("Stats")
+            .navigationTitle("Queue")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                Button("Done") { dismiss() }
+            }
         }
     }
 }
 
-// MARK: - Shared Helpers
-struct TrackArtworkView: View {
-    let coverURL: URL?
+// MARK: - Shared Artwork & Helpers
+struct ArtworkView: View {
+    let track: Track
     let size: CGFloat
-    let cornerRadius: CGFloat
+    let radius: CGFloat
     
     var body: some View {
         Group {
-            if let coverURL, let uiImage = UIImage(contentsOfFile: coverURL.path) {
-                Image(uiImage: uiImage)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                ZStack {
-                    Color.purple.opacity(0.25)
-                    Image(systemName: "music.note")
-                        .font(.system(size: size * 0.35))
-                        .foregroundStyle(.white.opacity(0.75))
+            if let local = track.localCoverURL, let img = UIImage(contentsOfFile: local.path) {
+                Image(uiImage: img).resizable().scaledToFill()
+            } else if let str = track.artworkURLString, let url = URL(string: str) {
+                AsyncImage(url: url) { phase in
+                    if let img = phase.image {
+                        img.resizable().scaledToFill()
+                    } else {
+                        placeholder
+                    }
                 }
+            } else {
+                placeholder
             }
         }
         .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+    }
+    
+    private var placeholder: some View {
+        ZStack {
+            Color.purple.opacity(0.28)
+            Image(systemName: "music.note")
+                .font(.system(size: size * 0.34))
+                .foregroundStyle(.white.opacity(0.75))
+        }
     }
 }
 
