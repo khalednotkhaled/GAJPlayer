@@ -3,6 +3,8 @@ import AVFoundation
 import MediaPlayer
 import UniformTypeIdentifiers
 import CoreImage
+import AuthenticationServices
+import CryptoKit
 
 // MARK: - App Entry Point
 @main
@@ -42,9 +44,9 @@ enum Haptics {
 // MARK: - Models
 enum TrackSource: String, Codable {
     case local       // imported audio file
-    case ytBackend   // picked directly from the server's YouTube search
+    case ytBackend   // legacy: YouTube pick from the old server; now matched on Spotify
     case itunes      // legacy: 30s iTunes preview
-    case catalog     // Apple catalog metadata; audio matched through the server
+    case catalog     // Apple catalog (or Spotify) metadata; audio plays through Spotify
 }
 
 struct Track: Identifiable, Codable, Equatable, Hashable {
@@ -67,6 +69,7 @@ struct Track: Identifiable, Codable, Equatable, Hashable {
     var genre: String? = nil
     var trackNumber: Int? = nil
     var isExplicit: Bool? = nil
+    var spotifyURI: String? = nil
 
     var localAudioURL: URL? {
         guard source == .local, let localFileName else { return nil }
@@ -167,22 +170,6 @@ enum Route: Hashable {
 }
 
 // MARK: - API DTOs
-struct BackendSearchResponse: Decodable {
-    let results: [BackendTrack]
-    struct BackendTrack: Decodable {
-        let id: String
-        let title: String
-        let artist: String
-        let album: String?
-        let duration: Double?
-        let artwork: String?
-    }
-}
-
-struct BackendStreamResponse: Decodable {
-    let stream_url: String
-}
-
 struct ITunesResponse: Decodable {
     let results: [ITunesItem]
 }
@@ -455,41 +442,8 @@ enum CatalogAPI {
     }
 }
 
-// MARK: - Audio Matching (musiq-server: /search + /stream)
-enum AudioResolver {
-    static func serverSearch(_ query: String, server: String, limit: Int) async -> [BackendSearchResponse.BackendTrack] {
-        guard !server.isEmpty, var comps = URLComponents(string: "\(server)/search") else { return [] }
-        comps.queryItems = [URLQueryItem(name: "q", value: query), URLQueryItem(name: "limit", value: String(limit))]
-        guard let url = comps.url else { return [] }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 60  // free Render instances can take ~50s to wake up
-        do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return [] }
-            return try JSONDecoder().decode(BackendSearchResponse.self, from: data).results
-        } catch {
-            return []
-        }
-    }
-
-    static func streamURL(videoId: String, server: String) async -> URL? {
-        guard !server.isEmpty, let url = URL(string: "\(server)/stream/\(videoId)") else { return nil }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 60
-        do {
-            let (data, _) = try await URLSession.shared.data(for: req)
-            return URL(string: try JSONDecoder().decode(BackendStreamResponse.self, from: data).stream_url)
-        } catch {
-            return nil
-        }
-    }
-
-    static func findVideoId(for track: Track, server: String, excluding: Set<String>) async -> String? {
-        let query = "\(primaryArtist(track.artist)) \(cleanTitle(track.title)) audio"
-        let candidates = await serverSearch(query, server: server, limit: 8).filter { !excluding.contains($0.id) }
-        return candidates.max(by: { score($0, for: track) < score($1, for: track) })?.id
-    }
-
+// MARK: - Text Matching Helpers
+enum TextMatch {
     static func cleanTitle(_ s: String) -> String {
         s.replacingOccurrences(of: #"\s*[\(\[].*?[\)\]]"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespaces)
@@ -503,30 +457,358 @@ enum AudioResolver {
         s.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
     }
 
-    /// Higher is better: right title + artist, official/topic uploads, close duration; no remixes/live/sped-up unless asked for.
-    static func score(_ c: BackendSearchResponse.BackendTrack, for t: Track) -> Double {
-        let candidateTitle = c.title.lowercased()
-        let candidateWords = Set(tokens(c.title + " " + c.artist))
-        let wantedTitle = tokens(cleanTitle(t.title))
-        let wantedArtist = tokens(primaryArtist(t.artist))
-        let requestedWords = Set(tokens(t.title))
-        var s = 0.0
+    /// Words that mark a different version of a song; penalized unless the user asked for them.
+    static let unwantedVersions = ["live", "remix", "cover", "sped", "slowed", "nightcore", "karaoke", "instrumental",
+                                   "acapella", "acoustic", "reverb", "8d", "mashup", "remastered", "demo"]
+}
 
+// MARK: - Keychain (Spotify tokens)
+enum Keychain {
+    private static func baseQuery(_ key: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "musiq.spotify",
+         kSecAttrAccount as String: key]
+    }
+
+    static func set(_ value: String?, for key: String) {
+        SecItemDelete(baseQuery(key) as CFDictionary)
+        guard let value, let data = value.data(using: .utf8) else { return }
+        var add = baseQuery(key)
+        add[kSecValueData as String] = data
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        SecItemAdd(add as CFDictionary, nil)
+    }
+
+    static func get(_ key: String) -> String? {
+        var query = baseQuery(key)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+}
+
+// MARK: - Spotify DTOs
+struct SpotifyTokenResponse: Decodable {
+    let access_token: String
+    let refresh_token: String?
+    let expires_in: Int
+}
+
+struct SpImage: Decodable { let url: String; let width: Int? }
+struct SpArtist: Decodable { let id: String?; let name: String }
+struct SpAlbum: Decodable { let id: String?; let name: String; let images: [SpImage]; let release_date: String? }
+
+struct SpTrack: Decodable {
+    let id: String?
+    let uri: String
+    let name: String
+    let duration_ms: Double
+    let explicit: Bool?
+    let artists: [SpArtist]?
+    let album: SpAlbum?
+}
+
+struct SpSearch: Decodable {
+    let tracks: Page
+    struct Page: Decodable { let items: [SpTrack] }
+}
+
+struct SpDevices: Decodable {
+    let devices: [Device]
+    struct Device: Decodable {
+        let id: String?
+        let is_active: Bool
+        let is_restricted: Bool?
+        let type: String
+    }
+}
+
+struct SpPlayback: Decodable {
+    let is_playing: Bool
+    let progress_ms: Double?
+    let shuffle_state: Bool?
+    let repeat_state: String?
+    let item: SpTrack?
+}
+
+struct SpProfile: Decodable {
+    let display_name: String?
+    let product: String?
+}
+
+enum SpotifyError: LocalizedError {
+    case missingClientId
+    case denied
+    case tokenFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .missingClientId: return "Paste your Spotify Client ID first."
+        case .denied: return "Spotify login was cancelled or denied."
+        case .tokenFailed(let body): return "Spotify login failed: \(body.prefix(160))"
+        }
+    }
+}
+
+// MARK: - Spotify Login (OAuth PKCE, no client secret)
+@MainActor
+final class SpotifyAuth: NSObject, ASWebAuthenticationPresentationContextProviding {
+    static let shared = SpotifyAuth()
+    static let redirectURI = "musiq://callback"
+    static let clientIdKey = "musiq_spotify_client_id"
+    private static let scopes = "user-read-playback-state user-modify-playback-state user-read-currently-playing"
+
+    private var accessToken: String?
+    private var refreshToken: String?
+    private var expiry = Date.distantPast
+    private var session: ASWebAuthenticationSession?
+    private var refreshing: Task<String?, Never>?
+
+    var clientId: String {
+        (UserDefaults.standard.string(forKey: Self.clientIdKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var isLoggedIn: Bool { refreshToken != nil }
+
+    private override init() {
+        super.init()
+        accessToken = Keychain.get("access")
+        refreshToken = Keychain.get("refresh")
+        expiry = Date(timeIntervalSince1970: UserDefaults.standard.double(forKey: "musiq_spotify_expiry"))
+    }
+
+    nonisolated func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        MainActor.assumeIsolated {
+            UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .flatMap(\.windows)
+                .first { $0.isKeyWindow } ?? ASPresentationAnchor()
+        }
+    }
+
+    func login() async throws {
+        let clientId = self.clientId
+        guard !clientId.isEmpty else { throw SpotifyError.missingClientId }
+        let verifier = Self.randomVerifier()
+        let state = UUID().uuidString
+        var comps = URLComponents(string: "https://accounts.spotify.com/authorize")
+        comps?.queryItems = [
+            URLQueryItem(name: "client_id", value: clientId),
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "redirect_uri", value: Self.redirectURI),
+            URLQueryItem(name: "code_challenge_method", value: "S256"),
+            URLQueryItem(name: "code_challenge", value: Self.challenge(for: verifier)),
+            URLQueryItem(name: "scope", value: Self.scopes),
+            URLQueryItem(name: "state", value: state)
+        ]
+        guard let authURL = comps?.url else { throw SpotifyError.denied }
+
+        let callback: URL = try await withCheckedThrowingContinuation { cont in
+            let s = ASWebAuthenticationSession(url: authURL, callbackURLScheme: "musiq") { url, error in
+                if let url { cont.resume(returning: url) } else { cont.resume(throwing: error ?? SpotifyError.denied) }
+            }
+            s.presentationContextProvider = self
+            self.session = s
+            s.start()
+        }
+        session = nil
+
+        let items = URLComponents(url: callback, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        guard items.first(where: { $0.name == "state" })?.value == state,
+              let code = items.first(where: { $0.name == "code" })?.value else { throw SpotifyError.denied }
+        try await exchange([
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": Self.redirectURI,
+            "client_id": clientId,
+            "code_verifier": verifier
+        ])
+    }
+
+    func logout() {
+        accessToken = nil
+        refreshToken = nil
+        expiry = .distantPast
+        Keychain.set(nil, for: "access")
+        Keychain.set(nil, for: "refresh")
+    }
+
+    /// A non-expired access token, refreshing it when needed.
+    func validToken() async -> String? {
+        if let accessToken, Date() < expiry { return accessToken }
+        guard let refreshToken else { return nil }
+        if let refreshing { return await refreshing.value }
+        let clientId = self.clientId
+        let task = Task<String?, Never> {
+            do {
+                try await self.exchange(["grant_type": "refresh_token", "refresh_token": refreshToken, "client_id": clientId])
+                return self.accessToken
+            } catch {
+                return nil
+            }
+        }
+        refreshing = task
+        let token = await task.value
+        refreshing = nil
+        return token
+    }
+
+    private func exchange(_ form: [String: String]) async throws {
+        guard let url = URL(string: "https://accounts.spotify.com/api/token") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Self.formEncode(form).data(using: .utf8)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+            throw SpotifyError.tokenFailed(String(data: data, encoding: .utf8) ?? "HTTP error")
+        }
+        let token = try JSONDecoder().decode(SpotifyTokenResponse.self, from: data)
+        accessToken = token.access_token
+        if let newRefresh = token.refresh_token { refreshToken = newRefresh }
+        expiry = Date().addingTimeInterval(TimeInterval(max(token.expires_in - 60, 30)))
+        Keychain.set(accessToken, for: "access")
+        Keychain.set(refreshToken, for: "refresh")
+        UserDefaults.standard.set(expiry.timeIntervalSince1970, forKey: "musiq_spotify_expiry")
+    }
+
+    private static let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+
+    private static func formEncode(_ form: [String: String]) -> String {
+        form.map { key, value in
+            "\(key)=\(value.addingPercentEncoding(withAllowedCharacters: unreserved) ?? value)"
+        }.joined(separator: "&")
+    }
+
+    private static func randomVerifier() -> String {
+        let chars = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        return String((0..<64).map { _ in chars.randomElement() ?? "a" })
+    }
+
+    private static func challenge(for verifier: String) -> String {
+        Data(SHA256.hash(data: Data(verifier.utf8))).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+}
+
+// MARK: - Spotify Web API
+struct SpResponse {
+    let data: Data
+    let status: Int
+    var ok: Bool { (200...204).contains(status) }
+}
+
+@MainActor
+enum SpotifyAPI {
+    static func request(_ method: String, _ path: String, query: [String: String] = [:], body: [String: Any]? = nil) async -> SpResponse? {
+        guard let token = await SpotifyAuth.shared.validToken() else { return nil }
+        var comps = URLComponents(string: "https://api.spotify.com/v1\(path)")
+        if !query.isEmpty { comps?.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) } }
+        guard let url = comps?.url else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = 15
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if let body {
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        } else if method != "GET" {
+            req.httpBody = Data()
+        }
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            return SpResponse(data: data, status: (resp as? HTTPURLResponse)?.statusCode ?? 0)
+        } catch {
+            return nil
+        }
+    }
+
+    /// Fire-and-check player command; returns the HTTP status (nil = no network / not logged in).
+    @discardableResult
+    static func command(_ method: String, _ path: String, query: [String: String] = [:]) async -> Int? {
+        await request(method, path, query: query)?.status
+    }
+
+    static func profile() async -> SpProfile? {
+        guard let r = await request("GET", "/me"), r.ok else { return nil }
+        return try? JSONDecoder().decode(SpProfile.self, from: r.data)
+    }
+
+    static func playbackState() async -> SpPlayback? {
+        guard let r = await request("GET", "/me/player"), r.status == 200 else { return nil }
+        return try? JSONDecoder().decode(SpPlayback.self, from: r.data)
+    }
+
+    /// Active device first, then this phone, then anything controllable.
+    static func pickDevice() async -> String? {
+        guard let r = await request("GET", "/me/player/devices"), r.ok,
+              let list = try? JSONDecoder().decode(SpDevices.self, from: r.data) else { return nil }
+        let usable = list.devices.filter { $0.id != nil && $0.is_restricted != true }
+        return (usable.first { $0.is_active } ?? usable.first { $0.type == "Smartphone" } ?? usable.first)?.id
+    }
+
+    static func play(uris: [String], offset: Int, deviceId: String) async -> Int? {
+        await request("PUT", "/me/player/play", query: ["device_id": deviceId],
+                      body: ["uris": uris, "offset": ["position": offset], "position_ms": 0])?.status
+    }
+
+    static func track(from s: SpTrack) -> Track {
+        let art = s.album?.images.max(by: { ($0.width ?? 0) < ($1.width ?? 0) })?.url
+        return Track(
+            id: "sp_\(s.id ?? s.uri)",
+            title: s.name,
+            artist: (s.artists ?? []).map(\.name).joined(separator: ", "),
+            album: s.album?.name ?? "Single",
+            duration: s.duration_ms / 1000,
+            source: .catalog,
+            videoId: nil,
+            streamURLString: nil,
+            localFileName: nil,
+            artworkURLString: art,
+            localCoverFileName: nil,
+            dateAdded: Date(),
+            releaseYear: s.album?.release_date.map { String($0.prefix(4)) },
+            isExplicit: s.explicit,
+            spotifyURI: s.uri
+        )
+    }
+
+    /// Finds the Spotify version of a catalog/library song: exact field search first, then free text.
+    static func findURI(for t: Track, excluding: Set<String>) async -> String? {
+        let title = TextMatch.cleanTitle(t.title)
+        let artist = TextMatch.primaryArtist(t.artist)
+        for q in ["track:\(title) artist:\(artist)", "\(title) \(artist)"] {
+            guard let r = await request("GET", "/search", query: ["q": q, "type": "track", "limit": "10", "market": "from_token"]),
+                  r.ok,
+                  let found = try? JSONDecoder().decode(SpSearch.self, from: r.data) else { continue }
+            let candidates = found.tracks.items.filter { !excluding.contains($0.uri) }
+            if let best = candidates.max(by: { score($0, for: t) < score($1, for: t) }), score(best, for: t) >= 40 {
+                return best.uri
+            }
+        }
+        return nil
+    }
+
+    static func score(_ c: SpTrack, for t: Track) -> Double {
+        let artistNames = (c.artists ?? []).map(\.name).joined(separator: " ")
+        let candidateWords = Set(TextMatch.tokens(c.name + " " + artistNames))
+        let candidateTitle = Set(TextMatch.tokens(c.name))
+        let wantedTitle = TextMatch.tokens(TextMatch.cleanTitle(t.title))
+        let wantedArtist = TextMatch.tokens(TextMatch.primaryArtist(t.artist))
+        let requested = Set(TextMatch.tokens(t.title))
+        var s = 0.0
         if !wantedTitle.isEmpty {
-            s += Double(wantedTitle.filter { candidateWords.contains($0) }.count) / Double(wantedTitle.count) * 40
+            s += Double(wantedTitle.filter { candidateWords.contains($0) }.count) / Double(wantedTitle.count) * 45
         }
         if !wantedArtist.isEmpty {
-            s += Double(wantedArtist.filter { candidateWords.contains($0) }.count) / Double(wantedArtist.count) * 25
+            s += Double(wantedArtist.filter { candidateWords.contains($0) }.count) / Double(wantedArtist.count) * 35
         }
-        if c.artist.lowercased().hasSuffix("- topic") { s += 14 }
-        if candidateTitle.contains("official audio") { s += 10 } else if candidateTitle.contains("audio") { s += 5 }
-        if candidateTitle.contains("official video") || candidateTitle.contains("music video") { s -= 4 }
-
-        let penalties = ["live", "remix", "cover", "sped", "slowed", "nightcore", "karaoke", "instrumental",
-                         "reaction", "8d", "reverb", "acapella", "acoustic", "hour", "loop", "mashup", "tutorial", "lesson"]
-        for p in penalties where candidateWords.contains(p) && !requestedWords.contains(p) { s -= 22 }
-
-        if t.duration > 1, let d = c.duration, d > 0 { s -= min(abs(d - t.duration), 90) * 0.5 }
+        for p in TextMatch.unwantedVersions where candidateTitle.contains(p) && !requested.contains(p) { s -= 25 }
+        if t.duration > 1 { s -= min(abs(c.duration_ms / 1000 - t.duration), 60) * 0.4 }
         return s
     }
 }
@@ -534,7 +816,7 @@ enum AudioResolver {
 // MARK: - Lyrics (LRCLIB)
 enum LyricsAPI {
     static func fetch(title: String, artist: String, duration: Double) async -> [LyricLine] {
-        let clean = AudioResolver.cleanTitle(title)
+        let clean = TextMatch.cleanTitle(title)
 
         var get = URLComponents(string: "https://lrclib.net/api/get")
         var items = [URLQueryItem(name: "artist_name", value: artist), URLQueryItem(name: "track_name", value: clean)]
@@ -548,7 +830,7 @@ enum LyricsAPI {
         // Fallback: fuzzy search, prefer synced lyrics with the closest duration.
         var search = URLComponents(string: "https://lrclib.net/api/search")
         search?.queryItems = [URLQueryItem(name: "track_name", value: clean),
-                              URLQueryItem(name: "artist_name", value: AudioResolver.primaryArtist(artist))]
+                              URLQueryItem(name: "artist_name", value: TextMatch.primaryArtist(artist))]
         guard let url = search?.url, let list = await CatalogAPI.get(url, as: [LRCLibEntry].self) else { return [] }
         let ranked = list.sorted { a, b in
             let aSynced = a.syncedLyrics != nil, bSynced = b.syncedLyrics != nil
@@ -593,15 +875,15 @@ enum LyricsAPI {
 // MARK: - Core Engine
 @MainActor
 final class MusiQEngine: ObservableObject {
+    enum Backend { case none, local, spotify }
+
     // Library
     @Published var libraryTracks: [Track] = []
     @Published var recentlyPlayed: [Track] = []
 
     // Search
     @Published var results = CatalogResults()
-    @Published var webResults: [Track] = []
     @Published var isSearching = false
-    @Published var isSearchingWeb = false
     @Published var recentSearches: [String] = []
 
     // Home
@@ -620,6 +902,7 @@ final class MusiQEngine: ObservableObject {
     @Published var duration: Double = 1
     @Published var isShuffle = false
     @Published var isRepeat = false
+    @Published private(set) var backend: Backend = .none
     @Published var nowPlayingTint: Color = Theme.purpleDeep
     @Published var visualizerMode: VisualizerMode = .vinyl {
         didSet { UserDefaults.standard.set(visualizerMode.rawValue, forKey: "musiq_visualizer") }
@@ -633,11 +916,17 @@ final class MusiQEngine: ObservableObject {
     @Published var lyrics: [LyricLine] = []
     @Published var isLoadingLyrics = false
 
+    // Spotify account
+    @Published var spotifyClientId: String = "" {
+        didSet { UserDefaults.standard.set(spotifyClientId.trimmingCharacters(in: .whitespacesAndNewlines), forKey: SpotifyAuth.clientIdKey) }
+    }
+    @Published private(set) var spotifyConnected = false
+    @Published private(set) var spotifyUser: String?
+    @Published private(set) var spotifyIsPremium = false
+    @Published private(set) var isConnectingSpotify = false
+
     // Settings & stats
     @Published var totalSecondsListened: Double = 0
-    @Published var streamServerURL: String = "https://musiq-server-v76h.onrender.com" {
-        didSet { UserDefaults.standard.set(streamServerURL, forKey: "musiq_stream_server") }
-    }
     @Published var storefront: String = "us" {
         didSet {
             UserDefaults.standard.set(storefront, forKey: "musiq_storefront")
@@ -652,8 +941,13 @@ final class MusiQEngine: ObservableObject {
     private var statusObservation: NSKeyValueObservation?
     private var playToken = UUID()
     private var history: [Track] = []
-    private var matchCache: [String: String] = [:]
-    private var rejectedMatches: [String: Set<String>] = [:]
+    private var uriCache: [String: String] = [:]
+    private var rejectedURIs: [String: Set<String>] = [:]
+    private var uriToTrack: [String: Track] = [:]
+    private var currentSpotifyURI: String?
+    private var ignoreSpotifyTrackUntil = Date.distantPast
+    private var userQueuedCount = 0
+    private var pollTask: Task<Void, Never>?
     private var searchToken = 0
     private var chartsLoadedFor: String?
     private var nowPlayingArtwork: UIImage?
@@ -664,10 +958,6 @@ final class MusiQEngine: ObservableObject {
     private var tracksURL: URL { docsURL.appendingPathComponent("musiq_v4_tracks.json") }
     private var recentURL: URL { docsURL.appendingPathComponent("musiq_recent.json") }
 
-    var serverBase: String {
-        streamServerURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-    }
-
     var progress: Double { min(max(currentTime / max(duration, 1), 0), 1) }
 
     var lyricsAreSynced: Bool { lyrics.contains { $0.time > 0 } }
@@ -677,22 +967,29 @@ final class MusiQEngine: ObservableObject {
         return lyrics.lastIndex(where: { $0.time <= currentTime + 0.25 })
     }
 
+    /// Spotify owns its own queue, so MusiQ's copy is display-only there.
+    var queueIsEditable: Bool { backend != .spotify }
+
     init() {
         let d = UserDefaults.standard
         try? FileManager.default.createDirectory(at: coversURL, withIntermediateDirectories: true)
-        if let saved = d.string(forKey: "musiq_stream_server"), !saved.isEmpty { streamServerURL = saved }
         if let sf = d.string(forKey: "musiq_storefront"), !sf.isEmpty { storefront = sf }
         if let raw = d.string(forKey: "musiq_visualizer"), let mode = VisualizerMode(rawValue: raw) { visualizerMode = mode }
+        spotifyClientId = d.string(forKey: SpotifyAuth.clientIdKey) ?? ""
         totalSecondsListened = d.double(forKey: "musiq_total_seconds")
         recentSearches = d.stringArray(forKey: "musiq_recent_searches") ?? []
-        matchCache = (d.dictionary(forKey: "musiq_match_cache") as? [String: String]) ?? [:]
-        configureAudioSession()
+        uriCache = (d.dictionary(forKey: "musiq_spotify_uris") as? [String: String]) ?? [:]
+        spotifyConnected = SpotifyAuth.shared.isLoggedIn
         configureRemoteCommands()
         loadLibrary()
         loadRecent()
+        if spotifyConnected {
+            Task { await refreshSpotifyProfile() }
+        }
     }
 
-    private func configureAudioSession() {
+    // Activated only for local playback, so opening MusiQ never pauses Spotify.
+    private func activateAudioSession() {
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default)
@@ -700,6 +997,10 @@ final class MusiQEngine: ObservableObject {
         } catch {
             print("AudioSession error:", error)
         }
+    }
+
+    private func deactivateAudioSession() {
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     private func configureRemoteCommands() {
@@ -719,10 +1020,58 @@ final class MusiQEngine: ObservableObject {
     func showToast(_ text: String) {
         withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { toastMessage = text }
         Task {
-            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            try? await Task.sleep(nanoseconds: 2_400_000_000)
             if toastMessage == text {
                 withAnimation(.easeOut(duration: 0.2)) { toastMessage = nil }
             }
+        }
+    }
+
+    // MARK: Spotify Account
+    func connectSpotify() async {
+        isConnectingSpotify = true
+        defer { isConnectingSpotify = false }
+        do {
+            try await SpotifyAuth.shared.login()
+            spotifyConnected = true
+            await refreshSpotifyProfile()
+            showToast(spotifyIsPremium ? "Spotify connected ✓" : "Connected — full playback needs Spotify Premium")
+        } catch {
+            if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin { return }
+            showToast(error.localizedDescription)
+        }
+    }
+
+    func disconnectSpotify() {
+        SpotifyAuth.shared.logout()
+        spotifyConnected = false
+        spotifyUser = nil
+        spotifyIsPremium = false
+        if backend == .spotify {
+            stopPolling()
+            backend = .none
+            isPlaying = false
+        }
+        showToast("Spotify disconnected")
+    }
+
+    private func refreshSpotifyProfile() async {
+        guard let profile = await SpotifyAPI.profile() else { return }
+        spotifyUser = profile.display_name
+        spotifyIsPremium = profile.product == "premium"
+    }
+
+    /// Called when MusiQ comes to the foreground: pick up whatever Spotify is playing right now.
+    func appBecameActive() {
+        guard spotifyConnected, backend != .local else { return }
+        Task {
+            guard let state = await SpotifyAPI.playbackState(), state.item != nil else { return }
+            if backend == .none {
+                backend = .spotify
+                currentSpotifyURI = nil
+                if playingFrom == nil { playingFrom = "Spotify" }
+            }
+            if backend == .spotify { startPolling() }
         }
     }
 
@@ -802,8 +1151,8 @@ final class MusiQEngine: ObservableObject {
         saveRecent()
     }
 
-    private func saveMatchCache() {
-        UserDefaults.standard.set(matchCache, forKey: "musiq_match_cache")
+    private func saveURICache() {
+        UserDefaults.standard.set(uriCache, forKey: "musiq_spotify_uris")
     }
 
     func isSaved(_ track: Track) -> Bool {
@@ -819,7 +1168,7 @@ final class MusiQEngine: ObservableObject {
         } else {
             var t = track
             t.dateAdded = Date()
-            if t.videoId == nil { t.videoId = matchCache[t.id] }
+            if t.spotifyURI == nil { t.spotifyURI = uriCache[t.id] }
             libraryTracks.insert(t, at: 0)
             showToast("Saved to Library")
         }
@@ -845,7 +1194,6 @@ final class MusiQEngine: ObservableObject {
         let token = searchToken
         guard !q.isEmpty else {
             results = CatalogResults()
-            webResults = []
             isSearching = false
             return
         }
@@ -854,20 +1202,6 @@ final class MusiQEngine: ObservableObject {
         guard token == searchToken else { return }
         results = found
         isSearching = false
-    }
-
-    func searchWeb(_ query: String) async {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { webResults = []; return }
-        isSearchingWeb = true
-        let items = await AudioResolver.serverSearch(q, server: serverBase, limit: 25)
-        isSearchingWeb = false
-        webResults = items.map { item in
-            Track(id: "yt_\(item.id)", title: item.title, artist: item.artist, album: item.album ?? "YouTube",
-                  duration: item.duration ?? 0, source: .ytBackend, videoId: item.id, streamURLString: nil,
-                  localFileName: nil, artworkURLString: item.artwork, localCoverFileName: nil, dateAdded: Date())
-        }
-        if items.isEmpty { showToast("Server didn't answer — it may be waking up") }
     }
 
     func rememberSearch(_ query: String) {
@@ -898,20 +1232,15 @@ final class MusiQEngine: ObservableObject {
         chartsLoadedFor = country
     }
 
-    func testServer() async {
-        let r = await AudioResolver.serverSearch("test", server: serverBase, limit: 1)
-        showToast(r.isEmpty ? "Server didn't respond" : "Server online ✓")
-    }
-
     func resetMatches() {
-        matchCache = [:]
-        rejectedMatches = [:]
-        saveMatchCache()
-        for i in libraryTracks.indices where libraryTracks[i].source == .catalog {
-            libraryTracks[i].videoId = nil
+        uriCache = [:]
+        rejectedURIs = [:]
+        saveURICache()
+        for i in libraryTracks.indices where libraryTracks[i].source != .local {
+            libraryTracks[i].spotifyURI = nil
         }
         saveLibrary()
-        showToast("Audio matches reset")
+        showToast("Spotify matches reset")
     }
 
     // MARK: Local File Import
@@ -968,131 +1297,306 @@ final class MusiQEngine: ObservableObject {
     }
 
     // MARK: Playback
-    /// Plays `track`. With a `context` (album, chart, search results…) the songs after it become the queue.
+    /// Plays `track`. With a `context` (album, chart, search results…) the songs after it play next.
+    /// Imported files play in MusiQ; everything else plays through Spotify when connected.
     func play(_ track: Track, from context: [Track]? = nil, contextName: String? = nil) {
+        var list = [track]
         if let context, let idx = context.firstIndex(where: { $0.id == track.id }) {
-            queue = Array(context[(idx + 1)...])
+            list = Array(context[idx...])
             playingFrom = contextName
         }
         if let cur = currentTrack, cur.id != track.id {
             history.append(cur)
             if history.count > 50 { history.removeFirst() }
         }
-        start(track)
+        if track.source != .local && spotifyConnected {
+            startSpotify(Array(list.filter { $0.source != .local }.prefix(30)))
+        } else {
+            queue = Array(list.dropFirst())
+            startLocal(track)
+        }
     }
 
     func playAll(_ tracks: [Track], shuffled: Bool = false, name: String? = nil) {
         guard !tracks.isEmpty else { return }
-        isShuffle = shuffled
+        isShuffle = false
         let ordered = shuffled ? tracks.shuffled() : tracks
         play(ordered[0], from: ordered, contextName: name)
     }
 
-    private func start(_ track: Track) {
+    /// Shared reset for any newly started song.
+    @discardableResult
+    private func beginTrack(_ track: Track) -> UUID {
         Haptics.light()
         let token = UUID()
         playToken = token
-
         avPlayer?.pause()
         cleanupObservers()
         avPlayer = nil
         loopA = nil
         loopB = nil
-        lyrics = []
         nowPlayingArtwork = nil
         statusText = nil
-
         withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { currentTrack = track }
         currentTime = 0
         duration = max(track.duration, 1)
         isPlaying = false
-        isBuffering = true
-        noteRecentlyPlayed(track)
-        updateNowPlaying()
+        trackDidChange(track)
+        return token
+    }
 
-        Task { await refreshArtwork(for: track, token: token) }
+    private func trackDidChange(_ track: Track) {
+        lyrics = []
+        noteRecentlyPlayed(track)
+        Task { await refreshArtwork(for: track) }
         Task { await fetchLyrics(for: track) }
+    }
+
+    private func startLocal(_ track: Track) {
+        if backend == .spotify {
+            stopPolling()
+            Task { await SpotifyAPI.command("PUT", "/me/player/pause") }
+        }
+        beginTrack(track)
+        backend = .local
+        isBuffering = false
+
+        let url: URL?
+        if track.source == .local {
+            url = track.localAudioURL
+        } else {
+            url = track.streamURLString.flatMap { URL(string: $0) }
+            if url != nil { showToast("30s preview — connect Spotify in Settings for full songs") }
+        }
+        guard let url else {
+            showToast(spotifyConnected ? "No audio for this track" : "Connect Spotify in Settings to play this")
+            return
+        }
+        activateAudioSession()
+        let item = AVPlayerItem(url: url)
+        let player = AVPlayer(playerItem: item)
+        avPlayer = player
+        player.play()
+        isPlaying = true
+        attachObservers(to: player, item: item)
+        updateNowPlaying()
+    }
+
+    private func startSpotify(_ list: [Track]) {
+        guard let first = list.first else { return }
+        let token = beginTrack(first)
+        backend = .spotify
+        stopPolling()
+        deactivateAudioSession()
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        queue = Array(list.dropFirst())
+        userQueuedCount = 0
+        isBuffering = true
+        statusText = "Finding on Spotify…"
+
         Task {
-            let url = await resolveAudioURL(for: track, token: token)
+            // Keeps this alive for a few seconds if Spotify has to be opened.
+            let bgTask = UIApplication.shared.beginBackgroundTask(withName: "spotify-start")
+            defer { UIApplication.shared.endBackgroundTask(bgTask) }
+
+            let resolved = await resolveURIs(list)
+            guard token == playToken else { return }
+            guard let firstURI = resolved.first(where: { $0.0.id == first.id })?.1 else {
+                isBuffering = false
+                statusText = nil
+                showToast("Couldn't find this song on Spotify")
+                return
+            }
+            for (track, uri) in resolved {
+                var t = track
+                t.spotifyURI = uri
+                uriToTrack[uri] = t
+            }
+            let uris = resolved.map { $0.1 }
+            queue = resolved.filter { $0.0.id != first.id }.map { $0.0 }
+
+            statusText = "Starting Spotify…"
+            let started = await startOnDevice(uris: uris, offset: uris.firstIndex(of: firstURI) ?? 0)
             guard token == playToken else { return }
             isBuffering = false
             statusText = nil
-            guard let url else {
-                showToast("Couldn't find audio for this track")
-                return
-            }
-            let item = AVPlayerItem(url: url)
-            let player = AVPlayer(playerItem: item)
-            avPlayer = player
-            player.play()
+            guard started else { return }
+            currentSpotifyURI = firstURI
+            ignoreSpotifyTrackUntil = Date().addingTimeInterval(2)
             isPlaying = true
-            attachObservers(to: player, item: item)
-            updateNowPlaying()
+            startPolling()
         }
     }
 
-    private func resolveAudioURL(for track: Track, token: UUID) async -> URL? {
-        switch track.source {
-        case .local:
-            return track.localAudioURL
-        case .itunes:
-            return track.streamURLString.flatMap { URL(string: $0) }
-        case .ytBackend, .catalog:
-            var videoId = track.videoId ?? matchCache[track.id]
-            if videoId == nil, track.source == .catalog {
-                statusText = "Matching audio…"
-                videoId = await AudioResolver.findVideoId(for: track, server: serverBase, excluding: rejectedMatches[track.id] ?? [])
-                if let videoId { rememberMatch(videoId, for: track.id) }
+    /// Sends the songs to a Spotify device, launching the Spotify app first if none is available.
+    private func startOnDevice(uris: [String], offset: Int) async -> Bool {
+        var device = await SpotifyAPI.pickDevice()
+        if device == nil {
+            statusText = "Opening Spotify…"
+            guard let url = URL(string: "spotify:"), await UIApplication.shared.open(url) else {
+                showToast("Install the Spotify app to play full songs")
+                return false
             }
-            if let videoId, token == playToken {
-                statusText = "Loading stream…"
-                if let url = await AudioResolver.streamURL(videoId: videoId, server: serverBase) { return url }
+            var attempts = 0
+            while device == nil && attempts < 12 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                device = await SpotifyAPI.pickDevice()
+                attempts += 1
             }
-            if token == playToken, let preview = track.streamURLString, let url = URL(string: preview) {
-                showToast("Server unavailable — playing 30s preview")
-                return url
-            }
-            return nil
         }
+        guard let device else {
+            showToast("Spotify didn't respond — open it once, then tap play again")
+            return false
+        }
+        switch await SpotifyAPI.play(uris: uris, offset: offset, deviceId: device) {
+        case .some(200...204):
+            return true
+        case .some(403):
+            showToast("Spotify Premium is required to play full songs")
+        case .some(401):
+            showToast("Spotify session expired — reconnect in Settings")
+        default:
+            showToast("Spotify couldn't start playback")
+        }
+        return false
     }
 
-    private func rememberMatch(_ videoId: String, for trackId: String) {
-        matchCache[trackId] = videoId
-        saveMatchCache()
-        if let i = libraryTracks.firstIndex(where: { $0.id == trackId }) {
-            libraryTracks[i].videoId = videoId
-            saveLibrary()
+    /// Spotify URIs for `list`, in order; songs with no match are dropped. Results are cached.
+    private func resolveURIs(_ list: [Track]) async -> [(Track, String)] {
+        var found: [String: String] = [:]
+        var missing: [Track] = []
+        for t in list {
+            if let uri = t.spotifyURI ?? uriCache[t.id], !(rejectedURIs[t.id]?.contains(uri) ?? false) {
+                found[t.id] = uri
+            } else {
+                missing.append(t)
+            }
         }
+
+        let rejected = rejectedURIs
+        await withTaskGroup(of: (String, String?).self) { group in
+            var pending = ArraySlice(missing)
+            for _ in 0..<min(8, pending.count) {
+                let t = pending.removeFirst()
+                group.addTask { (t.id, await SpotifyAPI.findURI(for: t, excluding: rejected[t.id] ?? [])) }
+            }
+            for await (id, uri) in group {
+                if let uri { found[id] = uri }
+                if !pending.isEmpty {
+                    let t = pending.removeFirst()
+                    group.addTask { (t.id, await SpotifyAPI.findURI(for: t, excluding: rejected[t.id] ?? [])) }
+                }
+            }
+        }
+
+        var libraryChanged = false
+        for (id, uri) in found {
+            uriCache[id] = uri
+            if let i = libraryTracks.firstIndex(where: { $0.id == id }), libraryTracks[i].spotifyURI != uri {
+                libraryTracks[i].spotifyURI = uri
+                libraryChanged = true
+            }
+        }
+        saveURICache()
+        if libraryChanged { saveLibrary() }
+        return list.compactMap { t in found[t.id].map { (t, $0) } }
     }
 
-    /// The matcher picked the wrong upload: forget it and try the next best candidate.
+    /// The matcher picked the wrong version: forget it and try the next best Spotify result.
     func rematchCurrentAudio() {
-        guard var track = currentTrack, track.source == .catalog else {
-            showToast("Only catalog songs can be re-matched")
+        guard var track = currentTrack, track.source != .local, spotifyConnected else {
+            showToast("Connect Spotify to re-match songs")
             return
         }
-        if let bad = track.videoId ?? matchCache[track.id] {
-            rejectedMatches[track.id, default: []].insert(bad)
+        if let bad = track.spotifyURI ?? uriCache[track.id] {
+            rejectedURIs[track.id, default: []].insert(bad)
         }
-        matchCache[track.id] = nil
-        saveMatchCache()
+        uriCache[track.id] = nil
+        saveURICache()
         if let i = libraryTracks.firstIndex(where: { $0.id == track.id }) {
-            libraryTracks[i].videoId = nil
+            libraryTracks[i].spotifyURI = nil
             saveLibrary()
         }
-        track.videoId = nil
-        start(track)
+        track.spotifyURI = nil
+        startSpotify([track] + queue.filter { $0.source != .local })
         showToast("Finding a better match…")
     }
 
-    private func refreshArtwork(for track: Track, token: UUID) async {
+    // MARK: Spotify state sync
+    private func startPolling() {
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            var tick = 0
+            while !Task.isCancelled {
+                guard let self else { return }
+                if tick % 4 == 0 {
+                    await self.pollSpotify()
+                } else if self.isPlaying {
+                    self.currentTime = min(self.currentTime + 0.25, self.duration)
+                }
+                if self.isPlaying { self.countListening(0.25) }
+                tick += 1
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
+    }
+
+    private func stopPolling() {
+        pollTask?.cancel()
+        pollTask = nil
+    }
+
+    private func pollSpotify() async {
+        guard let state = await SpotifyAPI.playbackState(), backend == .spotify else { return }
+        // Right after starting a song Spotify may still report the previous one.
+        if let item = state.item, item.uri != currentSpotifyURI, Date() < ignoreSpotifyTrackUntil { return }
+
+        isPlaying = state.is_playing
+        currentTime = (state.progress_ms ?? 0) / 1000
+        if let shuffle = state.shuffle_state { isShuffle = shuffle }
+        if let repeatState = state.repeat_state { isRepeat = repeatState == "track" }
+        guard let item = state.item else { return }
+        if item.duration_ms > 0 { duration = item.duration_ms / 1000 }
+
+        if item.uri != currentSpotifyURI {
+            currentSpotifyURI = item.uri
+            let track = uriToTrack[item.uri] ?? SpotifyAPI.track(from: item)
+            if currentTrack?.id != track.id {
+                if let cur = currentTrack {
+                    history.append(cur)
+                    if history.count > 50 { history.removeFirst() }
+                }
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { currentTrack = track }
+                if let idx = queue.firstIndex(where: { $0.id == track.id }) {
+                    queue.removeFirst(idx + 1)
+                    userQueuedCount = max(0, userQueuedCount - (idx + 1))
+                }
+                loopA = nil
+                loopB = nil
+                trackDidChange(track)
+            }
+        }
+
+        if let a = loopA, let b = loopB, currentTime >= b { seek(to: a) }
+    }
+
+    private func countListening(_ seconds: Double) {
+        totalSecondsListened += seconds
+        listenTicks += 1
+        if listenTicks % 40 == 0 {
+            UserDefaults.standard.set(totalSecondsListened, forKey: "musiq_total_seconds")
+        }
+    }
+
+    private func refreshArtwork(for track: Track) async {
         let tint = await Palette.tint(for: track.artworkKey) ?? Theme.purpleDeep
-        guard token == playToken else { return }
+        guard currentTrack?.id == track.id else { return }
         nowPlayingArtwork = track.artworkKey.flatMap { ImageCache.shared.cached($0) }
         withAnimation(.easeInOut(duration: 0.6)) { nowPlayingTint = tint }
         updateNowPlaying()
     }
 
+    // MARK: Local playback observers
     private func attachObservers(to player: AVPlayer, item: AVPlayerItem) {
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] time in
             Task { @MainActor in
@@ -1100,13 +1604,7 @@ final class MusiQEngine: ObservableObject {
                 let secs = time.seconds
                 if secs.isFinite {
                     self.currentTime = secs
-                    if self.isPlaying {
-                        self.totalSecondsListened += 0.25
-                        self.listenTicks += 1
-                        if self.listenTicks % 40 == 0 {
-                            UserDefaults.standard.set(self.totalSecondsListened, forKey: "musiq_total_seconds")
-                        }
-                    }
+                    if self.isPlaying { self.countListening(0.25) }
                     if let a = self.loopA, let b = self.loopB, secs >= b {
                         self.seek(to: a)
                     }
@@ -1134,7 +1632,7 @@ final class MusiQEngine: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.isPlaying = false
-                self.showToast("Playback failed — try “Re-match audio”")
+                self.showToast("Playback failed")
             }
         }
     }
@@ -1148,29 +1646,70 @@ final class MusiQEngine: ObservableObject {
         statusObservation = nil
     }
 
+    // MARK: Transport controls
     func togglePlayPause() { Haptics.medium(); isPlaying ? pause() : resume() }
 
     func pause() {
-        avPlayer?.pause()
         isPlaying = false
         UserDefaults.standard.set(totalSecondsListened, forKey: "musiq_total_seconds")
-        updateNowPlaying()
+        if backend == .spotify {
+            Task { await SpotifyAPI.command("PUT", "/me/player/pause") }
+        } else {
+            avPlayer?.pause()
+            updateNowPlaying()
+        }
     }
 
     func resume() {
-        guard avPlayer != nil else {
-            if let currentTrack { start(currentTrack) }
-            return
+        switch backend {
+        case .spotify:
+            isPlaying = true
+            Task {
+                let status = await SpotifyAPI.command("PUT", "/me/player/play")
+                // Spotify was closed: start the current song again on a fresh device.
+                if !((200...204).contains(status ?? 0)), let track = currentTrack {
+                    play(track, from: [track] + queue, contextName: playingFrom)
+                }
+            }
+        case .local:
+            if avPlayer == nil {
+                if let currentTrack { startLocal(currentTrack) }
+                return
+            }
+            avPlayer?.play()
+            isPlaying = true
+            updateNowPlaying()
+        case .none:
+            if let track = currentTrack { play(track, from: [track] + queue, contextName: playingFrom) }
         }
-        avPlayer?.play()
-        isPlaying = true
-        updateNowPlaying()
     }
 
     func seek(to time: Double) {
-        avPlayer?.seek(to: CMTime(seconds: time, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         currentTime = time
-        updateNowPlaying()
+        if backend == .spotify {
+            Task { await SpotifyAPI.command("PUT", "/me/player/seek", query: ["position_ms": String(Int(time * 1000))]) }
+        } else {
+            avPlayer?.seek(to: CMTime(seconds: time, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            updateNowPlaying()
+        }
+    }
+
+    func toggleShuffle() {
+        Haptics.light()
+        isShuffle.toggle()
+        if backend == .spotify {
+            let state = isShuffle
+            Task { await SpotifyAPI.command("PUT", "/me/player/shuffle", query: ["state": state ? "true" : "false"]) }
+        }
+    }
+
+    func toggleRepeat() {
+        Haptics.light()
+        isRepeat.toggle()
+        if backend == .spotify {
+            let state = isRepeat
+            Task { await SpotifyAPI.command("PUT", "/me/player/repeat", query: ["state": state ? "track" : "off"]) }
+        }
     }
 
     func toggleABLoop() {
@@ -1195,11 +1734,41 @@ final class MusiQEngine: ObservableObject {
 
     func addToQueue(_ track: Track, playNext: Bool = false) {
         Haptics.success()
-        if playNext { queue.insert(track, at: 0) } else { queue.append(track) }
-        showToast(playNext ? "Playing Next" : "Added to Queue")
+        guard backend == .spotify, track.source != .local else {
+            if playNext { queue.insert(track, at: 0) } else { queue.append(track) }
+            showToast(playNext ? "Playing Next" : "Added to Queue")
+            return
+        }
+        // Spotify plays queued songs (first in, first out) before the rest of the album/playlist.
+        Task {
+            guard let match = await resolveURIs([track]).first else {
+                showToast("Couldn't find this song on Spotify")
+                return
+            }
+            let status = await SpotifyAPI.command("POST", "/me/player/queue", query: ["uri": match.1])
+            guard (200...204).contains(status ?? 0) else {
+                showToast("Spotify couldn't queue that")
+                return
+            }
+            var t = match.0
+            t.spotifyURI = match.1
+            uriToTrack[match.1] = t
+            queue.insert(t, at: min(userQueuedCount, queue.count))
+            userQueuedCount += 1
+            showToast("Added to Spotify queue")
+        }
     }
 
     func playNext() {
+        if backend == .spotify {
+            Haptics.light()
+            Task {
+                await SpotifyAPI.command("POST", "/me/player/next")
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                await pollSpotify()
+            }
+            return
+        }
         if !queue.isEmpty {
             let next = isShuffle ? queue.remove(at: Int.random(in: 0..<queue.count)) : queue.removeFirst()
             play(next)
@@ -1221,9 +1790,19 @@ final class MusiQEngine: ObservableObject {
 
     func playPrevious() {
         if currentTime > 3 { seek(to: 0); return }
+        if backend == .spotify {
+            Haptics.light()
+            Task {
+                await SpotifyAPI.command("POST", "/me/player/previous")
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                await pollSpotify()
+            }
+            return
+        }
         guard let previous = history.popLast() else { seek(to: 0); return }
         if let cur = currentTrack { queue.insert(cur, at: 0) }
-        start(previous)
+        play(previous)
+        _ = history.popLast()  // play() pushed the song we just left; it is already back in the queue
     }
 
     // MARK: Lyrics
@@ -1239,12 +1818,9 @@ final class MusiQEngine: ObservableObject {
         if let track = currentTrack { await fetchLyrics(for: track) }
     }
 
-    // MARK: Now Playing (Lock Screen / Control Center)
+    // MARK: Now Playing (Lock Screen) — Spotify shows its own for Spotify playback
     private func updateNowPlaying() {
-        guard let track = currentTrack else {
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-            return
-        }
+        guard backend == .local, let track = currentTrack else { return }
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.artist,
@@ -1593,6 +2169,7 @@ enum AppTab: String, CaseIterable {
 
 struct RootView: View {
     @EnvironmentObject var engine: MusiQEngine
+    @Environment(\.scenePhase) private var scenePhase
     @State private var tab: AppTab = .home
     @State private var showPlayer = false
     @State private var showImporter = false
@@ -1641,6 +2218,9 @@ struct RootView: View {
         }
         .fullScreenCover(isPresented: $showPlayer) {
             FullPlayerView().environmentObject(engine)
+        }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            if phase == .active { engine.appBecameActive() }
         }
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.audio], allowsMultipleSelection: true) { res in
             if case .success(let urls) = res {
@@ -1777,6 +2357,7 @@ struct HomeView: View {
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 30) {
                     header
+                    if !engine.spotifyConnected { connectBanner }
                     if !engine.recentlyPlayed.isEmpty { jumpBackIn }
                     topSongs
                     if !engine.chartAlbums.isEmpty { topAlbums }
@@ -1821,6 +2402,34 @@ struct HomeView: View {
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 20)
+    }
+
+    private var connectBanner: some View {
+        Button { showSettings = true } label: {
+            HStack(spacing: 14) {
+                Image(systemName: "dot.radiowaves.left.and.right")
+                    .font(.system(size: 20, weight: .bold))
+                    .frame(width: 44, height: 44)
+                    .background(Color.white.opacity(0.15), in: Circle())
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Connect Spotify").font(.system(size: 16, weight: .heavy))
+                    Text("Play full songs instead of 30-second previews")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+                Spacer()
+                Image(systemName: "chevron.right").font(.system(size: 13, weight: .bold))
+            }
+            .foregroundStyle(.white)
+            .padding(14)
+            .background(
+                LinearGradient(colors: [Color(red: 0.11, green: 0.6, blue: 0.3), Theme.purple],
+                               startPoint: .leading, endPoint: .trailing),
+                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+            )
+        }
+        .buttonStyle(PressableStyle())
+        .padding(.horizontal, 16)
     }
 
     private var jumpBackIn: some View {
@@ -1944,7 +2553,6 @@ enum SearchFilter: String, CaseIterable {
     case songs = "Songs"
     case artists = "Artists"
     case albums = "Albums"
-    case web = "YouTube"
 }
 
 struct SearchView: View {
@@ -1977,10 +2585,6 @@ struct SearchView: View {
                 try? await Task.sleep(nanoseconds: 350_000_000)
                 guard !Task.isCancelled else { return }
                 await engine.search(q)
-                if filter == .web { await engine.searchWeb(q) }
-            }
-            .onChange(of: filter) { _, newValue in
-                if newValue == .web { Task { await engine.searchWeb(query) } }
             }
         }
     }
@@ -2073,9 +2677,7 @@ struct SearchView: View {
 
     @ViewBuilder
     private var resultsView: some View {
-        if filter == .web {
-            webResultsView
-        } else if engine.isSearching && engine.results.isEmpty {
+        if engine.isSearching && engine.results.isEmpty {
             ProgressView().tint(Theme.purpleBright).padding(.top, 60)
         } else if engine.results.isEmpty {
             ContentUnavailableView.search(text: trimmed).padding(.top, 40)
@@ -2085,7 +2687,6 @@ struct SearchView: View {
             case .songs: songList(engine.results.songs)
             case .artists: artistList
             case .albums: albumGrid
-            case .web: EmptyView()
             }
         }
     }
@@ -2228,33 +2829,6 @@ struct SearchView: View {
             }
         }
         .padding(.horizontal, 20)
-    }
-
-    @ViewBuilder
-    private var webResultsView: some View {
-        if engine.isSearchingWeb && engine.webResults.isEmpty {
-            VStack(spacing: 10) {
-                ProgressView().tint(Theme.purpleBright)
-                Text("Asking your server… (first search can take a minute)")
-                    .font(.system(size: 13))
-                    .foregroundStyle(Theme.textDim)
-            }
-            .padding(.top, 60)
-        } else {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Uploads straight from YouTube — remixes, live sets, leaks. Metadata isn't cleaned up.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Theme.textDim)
-                    .padding(.horizontal, 20)
-                LazyVStack(spacing: 0) {
-                    ForEach(engine.webResults) { track in
-                        TrackRow(track: track, subtitle: track.artist) {
-                            engine.play(track, from: engine.webResults, contextName: "YouTube • \(trimmed)")
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -2705,34 +3279,35 @@ struct LibraryGroupView: View {
 struct SettingsView: View {
     @EnvironmentObject var engine: MusiQEngine
     @Environment(\.dismiss) private var dismiss
-    @State private var testing = false
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("https://…onrender.com", text: $engine.streamServerURL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                    Button {
-                        Task {
-                            testing = true
-                            await engine.testServer()
-                            testing = false
+                    if engine.spotifyConnected {
+                        LabeledContent("Account", value: engine.spotifyUser ?? "Connected")
+                        LabeledContent("Plan", value: engine.spotifyIsPremium ? "Premium ✓" : "Free — playback needs Premium")
+                        Button("Disconnect Spotify", role: .destructive) { engine.disconnectSpotify() }
+                    } else {
+                        TextField("Client ID", text: $engine.spotifyClientId)
+                            .font(.system(.body, design: .monospaced))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button {
+                            Task { await engine.connectSpotify() }
+                        } label: {
+                            HStack {
+                                Text("Connect Spotify")
+                                Spacer()
+                                if engine.isConnectingSpotify { ProgressView() }
+                            }
                         }
-                    } label: {
-                        HStack {
-                            Text("Test connection")
-                            Spacer()
-                            if testing { ProgressView() }
-                        }
+                        .disabled(engine.spotifyClientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || engine.isConnectingSpotify)
                     }
-                    .disabled(testing)
                 } header: {
-                    Text("Audio server")
+                    Text("Spotify")
                 } footer: {
-                    Text("Your musiq-server on Render. Free instances sleep, so the first song after a while can take up to a minute.")
+                    Text("Full songs play through the Spotify app (Premium required). Create an app at developer.spotify.com, add the redirect URI \(SpotifyAuth.redirectURI), then paste its Client ID here.")
                 }
 
                 Section {
@@ -2753,10 +3328,10 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Button("Reset audio matches", role: .destructive) { engine.resetMatches() }
+                    Button("Reset Spotify matches", role: .destructive) { engine.resetMatches() }
                     Button("Clear recent searches") { engine.clearRecentSearches() }
                 } footer: {
-                    Text("Reset matches if songs keep playing the wrong version. For one song, use “Re-match audio” in the player menu.")
+                    Text("Reset matches if songs keep playing the wrong version. For one song, use “Re-match on Spotify” in the player menu.")
                 }
             }
             .scrollContentBackground(.hidden)
@@ -2858,7 +3433,7 @@ struct FullPlayerView: View {
                                 : Label("Save to Library", systemImage: "heart")
                         }
                         Button { engine.rematchCurrentAudio() } label: {
-                            Label("Wrong audio? Re-match", systemImage: "arrow.triangle.2.circlepath")
+                            Label("Wrong version? Re-match on Spotify", systemImage: "arrow.triangle.2.circlepath")
                         }
                         Button { Task { await engine.refetchLyrics() } } label: {
                             Label("Re-fetch lyrics", systemImage: "quote.bubble")
@@ -2946,10 +3521,7 @@ struct FullPlayerView: View {
 
     private var controls: some View {
         HStack {
-            Button {
-                Haptics.light()
-                engine.isShuffle.toggle()
-            } label: {
+            Button { engine.toggleShuffle() } label: {
                 Image(systemName: "shuffle")
                     .font(.system(size: 20, weight: .bold))
                     .foregroundStyle(engine.isShuffle ? Theme.purpleBright : .white.opacity(0.7))
@@ -2979,10 +3551,7 @@ struct FullPlayerView: View {
                 Image(systemName: "forward.end.fill").font(.system(size: 30))
             }
             Spacer()
-            Button {
-                Haptics.light()
-                engine.isRepeat.toggle()
-            } label: {
+            Button { engine.toggleRepeat() } label: {
                 Image(systemName: "repeat.1")
                     .font(.system(size: 20, weight: .bold))
                     .foregroundStyle(engine.isRepeat ? Theme.purpleBright : .white.opacity(0.7))
@@ -3377,8 +3946,8 @@ struct QueueSheetView: View {
                         .listRowInsets(EdgeInsets())
                         .listRowBackground(Color.clear)
                     }
-                    .onDelete { engine.queue.remove(atOffsets: $0) }
-                    .onMove { engine.queue.move(fromOffsets: $0, toOffset: $1) }
+                    .onDelete(perform: engine.queueIsEditable ? { engine.queue.remove(atOffsets: $0) } : nil)
+                    .onMove(perform: engine.queueIsEditable ? { engine.queue.move(fromOffsets: $0, toOffset: $1) } : nil)
                 }
             }
             .listStyle(.plain)
@@ -3387,7 +3956,9 @@ struct QueueSheetView: View {
             .navigationTitle("Queue")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) { EditButton() }
+                if engine.queueIsEditable {
+                    ToolbarItem(placement: .topBarLeading) { EditButton() }
+                }
                 ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
             }
         }
