@@ -17,14 +17,14 @@ struct MusiQApp: App {
     }
 }
 
-// MARK: - Purple & Black Theme Tokens
+// MARK: - Purple & Black OLED Theme
 enum Theme {
-    static let bg = Color(red: 0.031, green: 0.031, blue: 0.047)        // #08080C OLED Black
-    static let surface = Color(red: 0.075, green: 0.067, blue: 0.110)   // #13111C Elevated Card
+    static let bg = Color(red: 0.031, green: 0.031, blue: 0.047)          // #08080C
+    static let surface = Color(red: 0.075, green: 0.067, blue: 0.110)     // #13111C
     static let surfaceHigh = Color(red: 0.118, green: 0.102, blue: 0.173)
-    static let purple = Color(red: 0.576, green: 0.200, blue: 0.918)    // #9333EA Primary Purple
-    static let purpleBright = Color(red: 0.659, green: 0.333, blue: 0.969) // #A855F7 Highlight
-    static let purpleDeep = Color(red: 0.196, green: 0.078, blue: 0.345)   // Ambient Glow
+    static let purple = Color(red: 0.576, green: 0.200, blue: 0.918)      // #9333EA
+    static let purpleBright = Color(red: 0.659, green: 0.333, blue: 0.969) // #A855F7
+    static let purpleDeep = Color(red: 0.196, green: 0.078, blue: 0.345)
     static let border = Color.white.opacity(0.08)
 }
 
@@ -45,6 +45,7 @@ struct Track: Identifiable, Codable, Equatable, Hashable {
     let id: String
     var title: String
     var artist: String
+    var album: String
     var duration: Double
     var source: TrackSource
     var videoId: String?
@@ -68,10 +69,18 @@ struct Track: Identifiable, Codable, Equatable, Hashable {
     }
 }
 
-struct Playlist: Identifiable, Codable {
-    let id: UUID
-    var name: String
-    var trackIDs: [String]
+struct TrackGroup: Identifiable {
+    let id: String
+    let name: String
+    let subtitle: String
+    let artworkURLString: String?
+    let tracks: [Track]
+}
+
+enum BrowsePriority: String, CaseIterable {
+    case songs = "Songs"
+    case artists = "By Artist"
+    case albums = "By Album"
 }
 
 struct LyricLine: Identifiable, Equatable {
@@ -93,6 +102,7 @@ private struct BackendSearchResponse: Decodable {
         let id: String
         let title: String
         let artist: String
+        let album: String?
         let duration: Double?
         let artwork: String?
     }
@@ -108,6 +118,7 @@ private struct ITunesSearchResponse: Decodable {
         let trackId: Int?
         let trackName: String?
         let artistName: String?
+        let collectionName: String?
         let previewUrl: String?
         let artworkUrl100: String?
         let trackTimeMillis: Double?
@@ -123,7 +134,6 @@ private struct LRCLibResponse: Decodable {
 @MainActor
 final class MusiQEngine: ObservableObject {
     @Published var libraryTracks: [Track] = []
-    @Published var playlists: [Playlist] = []
     @Published var searchResults: [Track] = []
     @Published var isSearching: Bool = false
     
@@ -146,9 +156,9 @@ final class MusiQEngine: ObservableObject {
     @Published var lyrics: [LyricLine] = []
     @Published var isLoadingLyrics: Bool = false
     
-    // Stats & Settings
+    // Stats & Render Server URL
     @Published var totalSecondsListened: Double = 0
-    @Published var streamServerURL: String = "" {
+    @Published var streamServerURL: String = "https://musiq-server-v76h.onrender.com" {
         didSet { UserDefaults.standard.set(streamServerURL, forKey: "musiq_stream_server") }
     }
     @Published var toastMessage: String?
@@ -159,8 +169,7 @@ final class MusiQEngine: ObservableObject {
     
     private var docsURL: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] }
     private var coversURL: URL { docsURL.appendingPathComponent("Covers", isDirectory: true) }
-    private var tracksURL: URL { docsURL.appendingPathComponent("musiq_v3_tracks.json") }
-    private var playlistsURL: URL { docsURL.appendingPathComponent("musiq_v3_playlists.json") }
+    private var tracksURL: URL { docsURL.appendingPathComponent("musiq_v4_tracks.json") }
     
     var activeLyricLine: LyricLine? {
         guard !lyrics.isEmpty else { return nil }
@@ -169,7 +178,9 @@ final class MusiQEngine: ObservableObject {
     
     init() {
         try? FileManager.default.createDirectory(at: coversURL, withIntermediateDirectories: true)
-        streamServerURL = UserDefaults.standard.string(forKey: "musiq_stream_server") ?? ""
+        if let savedServer = UserDefaults.standard.string(forKey: "musiq_stream_server"), !savedServer.isEmpty {
+            streamServerURL = savedServer
+        }
         totalSecondsListened = UserDefaults.standard.double(forKey: "musiq_total_seconds")
         configureAudioSession()
         configureRemoteCommands()
@@ -209,21 +220,59 @@ final class MusiQEngine: ObservableObject {
         }
     }
     
+    // MARK: Grouping Helpers (Artist & Album Priority)
+    func groupTracks(_ tracks: [Track], by priority: BrowsePriority) -> [TrackGroup] {
+        switch priority {
+        case .songs:
+            return []
+        case .artists:
+            let grouped = Dictionary(grouping: tracks) { track in
+                let trimmed = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? "Unknown Artist" : trimmed
+            }
+            return grouped.keys.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }.map { artist in
+                let items = grouped[artist] ?? []
+                let albumCount = Set(items.map(\.album)).count
+                return TrackGroup(
+                    id: "artist_\(artist)",
+                    name: artist,
+                    subtitle: "\(items.count) \(items.count == 1 ? "song" : "songs") • \(albumCount) \(albumCount == 1 ? "album" : "albums")",
+                    artworkURLString: items.first?.artworkURLString,
+                    tracks: items
+                )
+            }
+        case .albums:
+            let grouped = Dictionary(grouping: tracks) { track in
+                let trimmed = track.album.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? "Singles & Other" : trimmed
+            }
+            return grouped.keys.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }.map { album in
+                let items = grouped[album] ?? []
+                let primaryArtist = items.first?.artist ?? "Various Artists"
+                return TrackGroup(
+                    id: "album_\(album)_\(primaryArtist)",
+                    name: album,
+                    subtitle: "\(primaryArtist) • \(items.count) \(items.count == 1 ? "track" : "tracks")",
+                    artworkURLString: items.first?.artworkURLString,
+                    tracks: items
+                )
+            }
+        }
+    }
+    
     // MARK: Persistence
     func loadLibrary() {
-        if let data = try? Data(contentsOf: tracksURL),
-           let decoded = try? JSONDecoder().decode([Track].self, from: data) {
-            libraryTracks = decoded.filter { $0.source != .local || ($0.localAudioURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false) }
-        }
-        if let data = try? Data(contentsOf: playlistsURL),
-           let decoded = try? JSONDecoder().decode([Playlist].self, from: data) {
-            playlists = decoded
+        guard let data = try? Data(contentsOf: tracksURL),
+              let decoded = try? JSONDecoder().decode([Track].self, from: data) else { return }
+        libraryTracks = decoded.filter {
+            $0.source != .local || ($0.localAudioURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
         }
     }
     
     func saveLibrary() {
-        if let data = try? JSONEncoder().encode(libraryTracks) { try? data.write(to: tracksURL, options: .atomic) }
-        if let data = try? JSONEncoder().encode(playlists) { try? data.write(to: playlistsURL, options: .atomic) }
+        if let data = try? JSONEncoder().encode(libraryTracks) {
+            try? data.write(to: tracksURL, options: .atomic)
+        }
     }
     
     func isSaved(_ track: Track) -> Bool {
@@ -245,14 +294,7 @@ final class MusiQEngine: ObservableObject {
         saveLibrary()
     }
     
-    func createPlaylist(name: String) {
-        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
-        playlists.append(Playlist(id: UUID(), name: clean, trackIDs: []))
-        saveLibrary()
-    }
-    
-    // MARK: Online Search (Custom yt-dlp Backend OR iTunes Fallback)
+    // MARK: Online Search (Render Server First, iTunes Catalog Fallback)
     func searchOnline(query: String) async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
@@ -264,33 +306,35 @@ final class MusiQEngine: ObservableObject {
         
         let base = streamServerURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         
-        if !base.isEmpty, let url = URL(string: "\(base)/search?q=\(encoded)&limit=20") {
+        if !base.isEmpty, let url = URL(string: "\(base)/search?q=\(encoded)&limit=25") {
             do {
-                let (data, _) = try await URLSession.shared.data(from: url)
-                let decoded = try JSONDecoder().decode(BackendSearchResponse.self, from: data)
-                searchResults = decoded.results.map { item in
-                    Track(
-                        id: "yt_\(item.id)",
-                        title: item.title,
-                        artist: item.artist,
-                        duration: item.duration ?? 180,
-                        source: .ytBackend,
-                        videoId: item.id,
-                        streamURLString: nil,
-                        localFileName: nil,
-                        artworkURLString: item.artwork,
-                        localCoverFileName: nil,
-                        dateAdded: Date()
-                    )
+                let (data, resp) = try await URLSession.shared.data(from: url)
+                if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                    let decoded = try JSONDecoder().decode(BackendSearchResponse.self, from: data)
+                    searchResults = decoded.results.map { item in
+                        Track(
+                            id: "yt_\(item.id)",
+                            title: item.title,
+                            artist: item.artist,
+                            album: item.album ?? "Single",
+                            duration: item.duration ?? 180,
+                            source: .ytBackend,
+                            videoId: item.id,
+                            streamURLString: nil,
+                            localFileName: nil,
+                            artworkURLString: item.artwork,
+                            localCoverFileName: nil,
+                            dateAdded: Date()
+                        )
+                    }
+                    return
                 }
-                return
             } catch {
-                showToast("Server unreachable — using Catalog preview")
+                showToast("Server waking up — using Catalog preview")
             }
         }
         
-        // Fallback: iTunes Catalog (Mainstream artists, 600x600 art, 30s previews)
-        guard let url = URL(string: "https://itunes.apple.com/search?term=\(encoded)&media=music&entity=song&limit=25") else { return }
+        guard let url = URL(string: "https://itunes.apple.com/search?term=\(encoded)&media=music&entity=song&limit=30") else { return }
         do {
             let (data, _) = try await URLSession.shared.data(from: url)
             let decoded = try JSONDecoder().decode(ITunesSearchResponse.self, from: data)
@@ -300,6 +344,7 @@ final class MusiQEngine: ObservableObject {
                     id: "itunes_\(item.trackId ?? Int.random(in: 1...999999))",
                     title: title,
                     artist: item.artistName ?? "Unknown Artist",
+                    album: item.collectionName ?? "Single",
                     duration: (item.trackTimeMillis ?? 30000) / 1000.0,
                     source: .itunes,
                     videoId: nil,
@@ -331,12 +376,14 @@ final class MusiQEngine: ObservableObject {
             
             var title = sourceURL.deletingPathExtension().lastPathComponent
             var artist = "Unknown Artist"
+            var album = "Local Import"
             var coverName: String?
             
             for item in metadata {
                 guard let key = item.commonKey else { continue }
                 if key == .commonKeyTitle, let v = try? await item.load(.stringValue), !v.isEmpty { title = v }
                 if key == .commonKeyArtist, let v = try? await item.load(.stringValue), !v.isEmpty { artist = v }
+                if key == .commonKeyAlbumName, let v = try? await item.load(.stringValue), !v.isEmpty { album = v }
                 if key == .commonKeyArtwork, let data = try? await item.load(.dataValue) {
                     let name = "\(UUID().uuidString).jpg"
                     try? data.write(to: coversURL.appendingPathComponent(name), options: .atomic)
@@ -348,6 +395,7 @@ final class MusiQEngine: ObservableObject {
                 id: "local_\(UUID().uuidString)",
                 title: title,
                 artist: artist,
+                album: album,
                 duration: secs.isFinite ? secs : 0,
                 source: .local,
                 videoId: nil,
@@ -416,6 +464,12 @@ final class MusiQEngine: ObservableObject {
         }
     }
     
+    func playGroup(_ tracks: [Track]) {
+        guard let first = tracks.first else { return }
+        queue = Array(tracks.dropFirst())
+        play(first)
+    }
+    
     private func attachObservers(to player: AVPlayer, item: AVPlayerItem) {
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] time in
             Task { @MainActor in
@@ -457,11 +511,7 @@ final class MusiQEngine: ObservableObject {
         endObserver = nil
     }
     
-    func togglePlayPause() {
-        Haptics.medium()
-        isPlaying ? pause() : resume()
-    }
-    
+    func togglePlayPause() { Haptics.medium(); isPlaying ? pause() : resume() }
     func pause() { avPlayer?.pause(); isPlaying = false; updateNowPlaying() }
     func resume() { avPlayer?.play(); isPlaying = true; updateNowPlaying() }
     
@@ -515,7 +565,7 @@ final class MusiQEngine: ObservableObject {
         play(libraryTracks[(idx - 1 + libraryTracks.count) % libraryTracks.count])
     }
     
-    // MARK: Synced Lyrics (LRCLIB + Re-Fetch)
+    // MARK: Synced Lyrics (LRCLIB)
     func fetchLyrics(for track: Track) async {
         isLoadingLyrics = true
         defer { isLoadingLyrics = false }
@@ -559,6 +609,7 @@ final class MusiQEngine: ObservableObject {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = [
             MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.artist,
+            MPMediaItemPropertyAlbumTitle: track.album,
             MPMediaItemPropertyPlaybackDuration: duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
@@ -629,10 +680,12 @@ struct MainTabView: View {
     }
 }
 
-// MARK: - Search & Stream View
+// MARK: - Search View (Render Link Box + Artist / Album Priority)
 struct SearchStreamView: View {
     @EnvironmentObject var engine: MusiQEngine
     @State private var query = ""
+    @State private var priority: BrowsePriority = .songs
+    @State private var serverDraft = ""
     private let quickArtists = ["Kanye West", "Drake", "Kendrick Lamar", "Travis Scott", "Frank Ocean", "The Weeknd"]
     
     var body: some View {
@@ -640,7 +693,42 @@ struct SearchStreamView: View {
             ZStack {
                 Theme.bg.ignoresSafeArea()
                 
-                VStack(spacing: 0) {
+                VStack(spacing: 10) {
+                    // Paste Render Server Link Bar
+                    HStack(spacing: 8) {
+                        Image(systemName: "server.rack")
+                            .foregroundStyle(Theme.purpleBright)
+                        TextField("Paste Render URL (e.g. https://...onrender.com)", text: $serverDraft)
+                            .font(.caption)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button("Save") {
+                            engine.streamServerURL = serverDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            engine.showToast("Render server saved")
+                            Haptics.success()
+                        }
+                        .font(.caption.bold())
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Theme.purple)
+                        .foregroundStyle(.white)
+                        .clipShape(Capsule())
+                    }
+                    .padding(10)
+                    .background(Theme.surface)
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.purple.opacity(0.3), lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .padding(.horizontal, 16)
+                    
+                    // Priority Switcher (Songs / By Artist / By Album)
+                    Picker("Priority", selection: $priority) {
+                        ForEach(BrowsePriority.allCases, id: \.self) { p in
+                            Text(p.rawValue).tag(p)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 16)
+                    
                     if engine.isSearching {
                         Spacer()
                         ProgressView("Searching...")
@@ -649,7 +737,7 @@ struct SearchStreamView: View {
                     } else if engine.searchResults.isEmpty {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 18) {
-                                Text("Quick Search")
+                                Text("Quick Search Artists")
                                     .font(.headline)
                                     .foregroundStyle(.white.opacity(0.85))
                                 
@@ -669,52 +757,24 @@ struct SearchStreamView: View {
                                                     .foregroundStyle(Theme.purpleBright)
                                             }
                                             .padding(16)
-                                            .background(
-                                                LinearGradient(colors: [Theme.surfaceHigh, Theme.surface], startPoint: .topLeading, endPoint: .bottomTrailing)
-                                            )
+                                            .background(LinearGradient(colors: [Theme.surfaceHigh, Theme.surface], startPoint: .topLeading, endPoint: .bottomTrailing))
                                             .overlay(RoundedRectangle(cornerRadius: 14).stroke(Theme.purple.opacity(0.28), lineWidth: 1))
                                             .clipShape(RoundedRectangle(cornerRadius: 14))
                                         }
                                     }
                                 }
-                                
-                                if engine.streamServerURL.isEmpty {
-                                    HStack(spacing: 10) {
-                                        Image(systemName: "bolt.circle.fill").foregroundStyle(Theme.purpleBright)
-                                        Text("Add your Stream Server URL in Settings for full-length streams. Currently using 30s catalog previews.")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .padding(12)
-                                    .background(Theme.surface)
-                                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                                }
                             }
                             .padding(16)
+                            .padding(.bottom, 90)
                         }
                     } else {
-                        List {
-                            ForEach(engine.searchResults) { track in
-                                TrackRow(track: track)
-                                    .listRowBackground(Color.clear)
-                                    .listRowSeparatorTint(Theme.border)
-                                    .onTapGesture { engine.play(track) }
-                                    .swipeActions(edge: .leading) {
-                                        Button { engine.addToQueue(track, playNext: true) } label: {
-                                            Label("Play Next", systemImage: "text.insert")
-                                        }
-                                        .tint(Theme.purple)
-                                    }
-                            }
-                        }
-                        .listStyle(.plain)
-                        .scrollContentBackground(.hidden)
-                        .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 84) }
+                        GroupedTrackContent(tracks: engine.searchResults, priority: priority)
                     }
                 }
             }
+            .onAppear { serverDraft = engine.streamServerURL }
             .navigationTitle("Search")
-            .searchable(text: $query, prompt: "Kanye, Drake, songs...")
+            .searchable(text: $query, prompt: "Search artists, albums, songs...")
             .onSubmit(of: .search) {
                 Task { await engine.searchOnline(query: query) }
             }
@@ -722,10 +782,11 @@ struct SearchStreamView: View {
     }
 }
 
-// MARK: - Library View
+// MARK: - Library View (Artist / Album Priority + Local Import)
 struct LibraryView: View {
     @EnvironmentObject var engine: MusiQEngine
     @Binding var showFileImporter: Bool
+    @State private var priority: BrowsePriority = .artists
     
     var body: some View {
         NavigationStack {
@@ -743,28 +804,17 @@ struct LibraryView: View {
                             .tint(Theme.purple)
                     }
                 } else {
-                    List {
-                        ForEach(engine.libraryTracks) { track in
-                            TrackRow(track: track)
-                                .listRowBackground(Color.clear)
-                                .listRowSeparatorTint(Theme.border)
-                                .onTapGesture { engine.play(track) }
-                                .swipeActions(edge: .leading) {
-                                    Button { engine.addToQueue(track, playNext: true) } label: {
-                                        Label("Play Next", systemImage: "text.insert")
-                                    }
-                                    .tint(Theme.purple)
-                                }
-                                .swipeActions(edge: .trailing) {
-                                    Button(role: .destructive) { engine.toggleSave(track) } label: {
-                                        Label("Remove", systemImage: "trash")
-                                    }
-                                }
+                    VStack(spacing: 10) {
+                        Picker("Priority", selection: $priority) {
+                            ForEach(BrowsePriority.allCases, id: \.self) { p in
+                                Text(p.rawValue).tag(p)
+                            }
                         }
+                        .pickerStyle(.segmented)
+                        .padding(.horizontal, 16)
+                        
+                        GroupedTrackContent(tracks: engine.libraryTracks, priority: priority, allowDelete: true)
                     }
-                    .listStyle(.plain)
-                    .scrollContentBackground(.hidden)
-                    .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 84) }
                 }
             }
             .navigationTitle("Library")
@@ -779,6 +829,111 @@ struct LibraryView: View {
     }
 }
 
+// MARK: - Grouped Content (Songs, Artists, Albums)
+struct GroupedTrackContent: View {
+    @EnvironmentObject var engine: MusiQEngine
+    let tracks: [Track]
+    let priority: BrowsePriority
+    var allowDelete: Bool = false
+    
+    var body: some View {
+        if priority == .songs {
+            List {
+                ForEach(tracks) { track in
+                    TrackRow(track: track)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparatorTint(Theme.border)
+                        .onTapGesture { engine.play(track) }
+                        .swipeActions(edge: .leading) {
+                            Button { engine.addToQueue(track, playNext: true) } label: {
+                                Label("Play Next", systemImage: "text.insert")
+                            }
+                            .tint(Theme.purple)
+                        }
+                        .swipeActions(edge: .trailing) {
+                            if allowDelete {
+                                Button(role: .destructive) { engine.toggleSave(track) } label: {
+                                    Label("Remove", systemImage: "trash")
+                                }
+                            }
+                        }
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 84) }
+        } else {
+            let groups = engine.groupTracks(tracks, by: priority)
+            List {
+                ForEach(groups) { group in
+                    NavigationLink {
+                        GroupDetailView(group: group)
+                    } label: {
+                        HStack(spacing: 12) {
+                            ArtworkView(track: group.tracks.first!, size: 52, radius: priority == .artists ? 26 : 10)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(group.name)
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                Text(group.subtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .listRowBackground(Color.clear)
+                    .listRowSeparatorTint(Theme.border)
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 84) }
+        }
+    }
+}
+
+struct GroupDetailView: View {
+    @EnvironmentObject var engine: MusiQEngine
+    let group: TrackGroup
+    
+    var body: some View {
+        ZStack {
+            Theme.bg.ignoresSafeArea()
+            List {
+                Section {
+                    Button { engine.playGroup(group.tracks) } label: {
+                        HStack {
+                            Image(systemName: "play.fill")
+                            Text("Play All (\(group.tracks.count))")
+                                .fontWeight(.semibold)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(Theme.purple)
+                        .foregroundStyle(.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+                    .listRowBackground(Color.clear)
+                }
+                
+                ForEach(group.tracks) { track in
+                    TrackRow(track: track)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparatorTint(Theme.border)
+                        .onTapGesture { engine.play(track) }
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 84) }
+        }
+        .navigationTitle(group.name)
+    }
+}
+
 // MARK: - Settings & Stats View
 struct SettingsStatsView: View {
     @EnvironmentObject var engine: MusiQEngine
@@ -786,8 +941,8 @@ struct SettingsStatsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Full-Length Stream Server (yt-dlp)") {
-                    TextField("https://your-server.onrender.com", text: $engine.streamServerURL)
+                Section("Render Stream Server URL") {
+                    TextField("https://musiq-server-v76h.onrender.com", text: $engine.streamServerURL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
@@ -827,7 +982,7 @@ struct TrackRow: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(engine.currentTrack?.id == track.id ? Theme.purpleBright : .white)
                     .lineLimit(1)
-                Text("\(track.artist) • \(formatTime(track.duration))")
+                Text("\(track.artist) • \(track.album)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -894,7 +1049,7 @@ struct MiniPlayerBar: View {
     }
 }
 
-// MARK: - Full Player View (Purple & Black + Inline Lyrics + A-B Loop + 3-Way Deck)
+// MARK: - Full Player View
 struct FullPlayerView: View {
     @EnvironmentObject var engine: MusiQEngine
     @Environment(\.dismiss) private var dismiss
@@ -905,7 +1060,6 @@ struct FullPlayerView: View {
     
     var body: some View {
         ZStack {
-            // Deep Purple & Black Ambient Backdrop
             Theme.bg.ignoresSafeArea()
             RadialGradient(
                 colors: [Theme.purpleDeep.opacity(0.85), Theme.bg],
@@ -917,7 +1071,6 @@ struct FullPlayerView: View {
             
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 20) {
-                    // Header
                     HStack {
                         Button { dismiss() } label: {
                             Image(systemName: "chevron.down")
@@ -942,18 +1095,16 @@ struct FullPlayerView: View {
                     .padding(.horizontal, 20)
                     .padding(.top, 12)
                     
-                    // 3-Way Visualizer Deck
                     if let track = engine.currentTrack {
                         VisualizerDeckView(track: track, mode: engine.visualizerMode, isPlaying: engine.isPlaying)
                             .padding(.top, 8)
                         
-                        // Title, Artist & Inline Live Lyric
                         VStack(spacing: 6) {
                             Text(track.title)
                                 .font(.title2.bold())
                                 .multilineTextAlignment(.center)
                                 .lineLimit(1)
-                            Text(track.artist)
+                            Text("\(track.artist) • \(track.album)")
                                 .font(.subheadline)
                                 .foregroundStyle(.white.opacity(0.65))
                                 .lineLimit(1)
@@ -964,13 +1115,11 @@ struct FullPlayerView: View {
                                     .foregroundStyle(Theme.purpleBright)
                                     .lineLimit(1)
                                     .padding(.top, 4)
-                                    .transition(.opacity)
                             }
                         }
                         .padding(.horizontal, 24)
                     }
                     
-                    // Interactive Scrubber
                     VStack(spacing: 8) {
                         GeometryReader { geo in
                             let val = isDragging ? dragTime : engine.currentTime
@@ -1007,7 +1156,6 @@ struct FullPlayerView: View {
                     }
                     .padding(.horizontal, 26)
                     
-                    // A-B Loop Pill
                     Button { engine.toggleABLoop() } label: {
                         Text(engine.loopB != nil ? "Looping A-B" : (engine.loopA != nil ? "Set Point B" : "A-B Loop"))
                             .font(.caption.weight(.semibold))
@@ -1018,7 +1166,6 @@ struct FullPlayerView: View {
                             .clipShape(Capsule())
                     }
                     
-                    // Transport Controls
                     HStack(spacing: 32) {
                         Button { engine.isShuffle.toggle() } label: {
                             Image(systemName: "shuffle")
@@ -1042,11 +1189,9 @@ struct FullPlayerView: View {
                     }
                     .foregroundStyle(.white)
                     
-                    // Lyrics Card with Re-Fetch Button
                     VStack(alignment: .leading, spacing: 12) {
                         HStack {
-                            Text("Lyrics")
-                                .font(.headline)
+                            Text("Lyrics").font(.headline)
                             Spacer()
                             Button {
                                 if let track = engine.currentTrack {
@@ -1097,12 +1242,8 @@ struct FullPlayerView: View {
                 }
             }
         }
-        .sheet(isPresented: $showLyricsSheet) {
-            LyricsSheetView().environmentObject(engine)
-        }
-        .sheet(isPresented: $showQueueSheet) {
-            QueueSheetView().environmentObject(engine)
-        }
+        .sheet(isPresented: $showLyricsSheet) { LyricsSheetView().environmentObject(engine) }
+        .sheet(isPresented: $showQueueSheet) { QueueSheetView().environmentObject(engine) }
     }
 }
 
